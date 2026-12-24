@@ -168,7 +168,7 @@ export function generatePluginCode(
   let usesDetain = false;
   let usesCustomClasses = false;
   let usesStatHelper = false;
-  let usesHealKill = false;
+  let usesKill = false;
   let usesEffects = false;
   let usesPlayerFlag = false;
   let usesTeleport = false;
@@ -498,21 +498,12 @@ export function generatePluginCode(
           break;
         case 'actModifyStat': {
           usesTargets = true;
-          const st = String(v.stat || 'health');
-          if (['heal', 'hurt'].includes(String(v.op))) usesHealKill = true;
-          else if (st === 'staminaUsage' || st === 'staminaRegen') {
-            usesStatHelper = true;
-            diag(
-              'error',
-              `Modify Stat uses "${st === 'staminaUsage' ? 'Stamina Drain ×' : 'Stamina Regen ×'}" (${st === 'staminaUsage' ? 'StaminaUsageMultiplier' : 'StaminaRegenMultiplier'}), which is EXILED-only and does not exist on LabAPI 15.0 Player. Use "Stamina (0-1)" or status effects (Invigorated / Exhausted / MovementBoost) instead.`,
-              node.id,
-            );
-          } else if (st.startsWith('stamina')) usesStatHelper = true;
+          if (String(v.stat || 'health') === 'stamina') usesStatHelper = true;
           break;
         }
         case 'actKill':
           usesTargets = true;
-          usesHealKill = true;
+          usesKill = true;
           break;
         case 'actModifyEffect':
           usesTargets = true;
@@ -1157,11 +1148,10 @@ export function generatePluginCode(
           const stat = String(v.stat || 'health');
           const amt = toFloatStr(v.amount, 100);
           const targetExpr = tgt();
-          if (op === 'heal' || op === 'hurt') {
-            out.push(`${pad}foreach (${profile.playerType} p in ${targetExpr}) if (p != null) TryHealOrDamage(p, ${esc(op)}, ${amt}, ${esc(String(v.reason || 'Damaged by plugin'))});`);
+          if (stat === 'stamina') {
+            out.push(`${pad}foreach (${profile.playerType} p in ${targetExpr}) if (p != null) TryModifyStat(p, "Stamina", ${esc(op)}, ${amt});`);
           } else if (stat.startsWith('stamina')) {
-            const prop = stat === 'staminaUsage' ? 'StaminaUsageMultiplier' : stat === 'staminaRegen' ? 'StaminaRegenMultiplier' : 'Stamina';
-            out.push(`${pad}foreach (${profile.playerType} p in ${targetExpr}) if (p != null) TryModifyStat(p, ${esc(prop)}, ${esc(op)}, ${amt});`);
+            break;
           } else {
             const prop = stat === 'ahp' ? 'ArtificialHealth' : stat === 'hume' ? 'HumeShield' : stat === 'maxHealth' ? 'MaxHealth' : 'Health';
             if (op === 'set') out.push(`${pad}foreach (${profile.playerType} p in ${targetExpr}) if (p != null) p.${prop} = ${amt};`);
@@ -1171,7 +1161,7 @@ export function generatePluginCode(
           break;
         }
         case 'actKill':
-          out.push(`${pad}foreach (${profile.playerType} p in ${tgt()}) if (p != null) TryHealOrDamage(p, "kill", 99999f, ${esc(String(v.reason || 'Eliminated'))});`);
+          out.push(`${pad}foreach (${profile.playerType} p in ${tgt()}) if (p != null) TryKill(p, ${esc(String(v.reason || 'Eliminated'))});`);
           break;
         case 'actModifyEffect': {
           const action = String(v.action || 'add');
@@ -2875,8 +2865,8 @@ export function generatePluginCode(
     }
   }
 
-  if (usesHealKill) {
-    lines.push(`        private static void TryHealOrDamage(${profile.playerType} p, string mode, float amount, string reason) { try { if (mode == "heal") p.Heal(amount); else if (mode == "kill") p.Kill(reason); else p.Damage(amount, reason); } catch { } }`);
+  if (usesKill) {
+    lines.push(`        private static void TryKill(${profile.playerType} p, string reason) { try { p.Kill(reason); } catch { } }`);
   }
 
   // ==================== EFFECTS ====================

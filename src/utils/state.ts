@@ -416,6 +416,15 @@ export function normalizeBlockTree(nodes: BlockNode[]): BlockNode[] {
         elseBody: elseBody || [],
       };
     }
+    if (raw.type === 'actModifyStat') {
+      const op = String(raw.values.op || 'set');
+      const { reason: _reason, ...rest } = raw.values;
+      return {
+        ...raw,
+        values: { ...rest, op: op === 'heal' ? 'add' : op === 'hurt' ? 'remove' : op },
+        body,
+      };
+    }
     const displayElements = raw.displayElements
       ? raw.displayElements.filter((el) => el && (el.kind === 'text' || el.kind === 'frame'))
       : undefined;
