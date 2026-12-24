@@ -1,0 +1,90 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+@layer base {
+  :root {
+    --bg-canvas: #0f0f0f;
+    --bg-bar: #141414;
+    --bg-panel: #161616;
+    --bg-card: #181818;
+    --bg-nested: #121212;
+    --bg-input: #101010;
+    --bg-hover: #242424;
+    --border-subtle: #232323;
+    --border-main: #2f2f2f;
+    --text-main: #e5e5e5;
+    --text-muted: #8f8f8f;
+    --grid-line: rgba(255, 255, 255, 0.032);
+    --accent: #c27803;
+    --accent-hover: #d98d14;
+    --syn-comment: #6f737a;
+    --syn-string: #9ec186;
+    --syn-number: #d4a36a;
+    --syn-keyword: #cf8e6d;
+    --syn-type: #b8b8c2;
+    --syn-plain: #d4d4d4;
+    --syn-key: #d4a36a;
+    --syn-line-num: #555555;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    font-family: var(--font-sans);
+    background-color: var(--bg-canvas);
+    color: var(--text-main);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Compact flat desktop scrollbars */
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: var(--bg-panel);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--border-main);
+    border: 2px solid var(--bg-panel);
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--text-muted);
+  }
+
+  input[type="number"]::-webkit-inner-spin-button,
+  input[type="number"]::-webkit-outer-spin-button {
+    opacity: 0.45;
+  }
+
+  select option,
+  select optgroup {
+    background-color: var(--bg-card);
+    color: var(--text-main);
+  }
+}
+
+.ide-canvas-grid {
+  background-color: var(--bg-canvas);
+  background-image:
+    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+  background-size: 32px 32px;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle focus ring consistent with active accent */
+.theme-focus:focus {
+  outline: none;
+  border-color: var(--accent);
+}

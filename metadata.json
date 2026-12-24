@@ -1,0 +1,6 @@
+{
+  "name": "Remix Remix SCP:SL Visual Editor",
+  "description": "Visual block-to-C# plugin builder for SCP: Secret Laboratory (LabAPI 15.0 Beta \u0026 EXILED 9.x) with editable JSON mappings, safeguards, and build kit export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
