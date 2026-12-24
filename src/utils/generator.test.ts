@@ -12,6 +12,7 @@ import {
   PROJECT_TEMPLATES,
   SCP_SL_HUD_ANCHORS,
   STAT_TYPES,
+  STAT_OPS,
   TELEPORT_DESTINATIONS,
 } from '../data/catalog';
 import { DEFAULT_MAPPINGS } from '../data/mappings';
@@ -550,7 +551,21 @@ test('target placeholders, stamina multiplier errors, divider/progress removal, 
   assert.ok(res.code.includes('FormatDynamicText("[player] -> [targetPlayer] ([targetRole] / [targetCustomRole])", player, p)'));
   assert.ok(res.code.includes('FormatDynamicText("For [targetPlayer] from [player]", player, p)'));
   assert.ok(res.code.includes('fi.AttachmentsCode = fi.Base.ValidateAttachmentsCode(parsedCode);'));
-  assert.ok(res.diagnostics.some((d) => d.severity === 'error' && d.message.includes('StaminaUsageMultiplier')));
-  assert.ok(res.diagnostics.some((d) => d.severity === 'error' && d.message.includes('StaminaRegenMultiplier')));
+  assert.ok(!res.diagnostics.some((d) => d.message.includes('StaminaUsageMultiplier')));
+  assert.ok(!res.diagnostics.some((d) => d.message.includes('StaminaRegenMultiplier')));
+  assert.ok(!res.code.includes('StaminaUsageMultiplier'));
 });
 
+
+test('Modify Stat has no heal/hurt ops and legacy saves migrate to add/remove', () => {
+  assert.deepEqual(STAT_OPS.map((o) => o.id), ['set', 'add', 'remove']);
+  const healBlock = createBlock('actModifyStat');
+  healBlock.values.op = 'heal';
+  healBlock.values.reason = 'x';
+  const hurtBlock = createBlock('actModifyStat');
+  hurtBlock.values.op = 'hurt';
+  const migrated = normalizeBlockTree([healBlock, hurtBlock]);
+  assert.equal(migrated[0].values.op, 'add');
+  assert.equal(migrated[1].values.op, 'remove');
+  assert.equal(migrated[0].values.reason, undefined);
+});

@@ -1061,21 +1061,15 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
         );
       case 'actModifyStat': {
         const op = String(v.op || 'set');
-        const isHealHurt = op === 'heal' || op === 'hurt';
         return (
           <>
             <select value={op} onChange={(e) => set({ op: e.target.value })} className={selectCls}>
               {STAT_OPS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
             </select>
-            {!isHealHurt && (
-              <select value={String(v.stat || 'health')} onChange={(e) => set({ stat: e.target.value })} className={selectCls}>
-                {STAT_TYPES.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
-              </select>
-            )}
+            <select value={String(v.stat || 'health')} onChange={(e) => set({ stat: e.target.value })} className={selectCls}>
+              {STAT_TYPES.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
+            </select>
             <input type="number" step="any" value={Number(v.amount ?? 100)} onChange={(e) => set({ amount: Number(e.target.value) })} className={`${inputCls} w-16`} />
-            {op === 'hurt' && (
-              <input type="text" value={String(v.reason || '')} onChange={(e) => set({ reason: e.target.value })} placeholder="reason" className={`${inputCls} w-32`} />
-            )}
             <span className={labelCls}>for</span>
             {renderTargetSelect('eventPlayer')}
           </>

@@ -421,9 +421,7 @@ export const STAT_TYPES = [
 export const STAT_OPS = [
   { id: 'set', label: 'Set' },
   { id: 'add', label: 'Add' },
-  { id: 'remove', label: 'Subtract' },
-  { id: 'heal', label: 'Heal (HP)' },
-  { id: 'hurt', label: 'Hurt (Damage)' },
+  { id: 'remove', label: 'Remove' },
 ];
 
 export const PLAYER_FLAGS = [
@@ -972,12 +970,11 @@ export const PALETTE_ITEMS: PaletteItemDef[] = [
     type: 'actModifyStat',
     category: 'players',
     title: 'Modify Stat',
-    summary: 'Set, add, subtract, heal, or hurt Health, AHP, Hume, Max HP, or Stamina',
+    summary: 'Set, add, or remove Health, AHP, Hume, Max HP, or Stamina',
     defaults: () => ({
       op: 'set',
       stat: 'health',
       amount: 100,
-      reason: 'Damaged by plugin',
       target: 'eventPlayer',
     }),
   },
