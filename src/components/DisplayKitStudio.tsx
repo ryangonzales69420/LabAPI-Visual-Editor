@@ -19,6 +19,12 @@ import type {
   DisplayKitJustify,
   DisplayKitTextAnchor,
 } from '../types/blocks';
+import {
+  hasTmpOnlyTags,
+  renderRichTextPreview,
+  RICH_TEXT_PRESETS,
+  wrapSelectionWithTag,
+} from '../utils/richText';
 
 interface DisplayKitStudioProps {
   canvasName: string;
@@ -87,41 +93,6 @@ function applySampleTokens(text: string): string {
   return out;
 }
 
-/** Safely render SCP:SL / Unity UI Toolkit inline rich-text tags (<b>, <i>, <color=...>) as React nodes. */
-function renderRichTextPreview(input: string): React.ReactNode {
-  const tokenRe = /(<\/?b>|<\/?i>|<color=(#[0-9a-fA-F]{3,8}|[a-zA-Z]+)>|<\/color>)/gi;
-  const parts = input.split(tokenRe);
-  let bold = false;
-  let italic = false;
-  const colorStack: string[] = [];
-  const nodes: React.ReactNode[] = [];
-  parts.forEach((part, idx) => {
-    if (!part) return;
-    const low = part.toLowerCase();
-    if (low === '<b>') { bold = true; return; }
-    if (low === '</b>') { bold = false; return; }
-    if (low === '<i>') { italic = true; return; }
-    if (low === '</i>') { italic = false; return; }
-    if (low === '</color>') { colorStack.pop(); return; }
-    const cm = part.match(/^<color=(#[0-9a-fA-F]{3,8}|[a-zA-Z]+)>$/i);
-    if (cm) { colorStack.push(cm[1]); return; }
-    const curColor = colorStack.length > 0 ? colorStack[colorStack.length - 1] : undefined;
-    nodes.push(
-      <span
-        key={idx}
-        style={{
-          fontWeight: bold ? 700 : undefined,
-          fontStyle: italic ? 'italic' : undefined,
-          color: curColor,
-        }}
-      >
-        {part}
-      </span>,
-    );
-  });
-  return nodes.length > 0 ? nodes : ' ';
-}
-
 export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
   canvasName,
   canvas: initialCanvas,
@@ -145,6 +116,7 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
   const [showHudGuide, setShowHudGuide] = useState(true);
   const [samplePreview, setSamplePreview] = useState(false);
   const stageHostRef = useRef<HTMLDivElement | null>(null);
+  const textAreaRef = useRef<HTMLTextAreaElement | null>(null);
   const [stageScale, setStageScale] = useState(640 / 1920);
 
   useEffect(() => {
@@ -254,7 +226,7 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
       txt.color = '#ffffff';
       txt.align = 'MiddleLeft';
       txt.marginLeft = 6;
-      setCanvas({ bgColor: '#000000', bgOpacity: 0, alignItems: 'FlexStart', justifyContent: 'FlexEnd' });
+      setCanvas((c) => ({ ...c, bgColor: '#000000', bgOpacity: 0, alignItems: 'FlexStart', justifyContent: 'FlexEnd' }));
       setElements([frame, txt]);
       setSelectedId(frame.id);
     } else if (presetId === 'above-hp') {
@@ -280,7 +252,7 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
       txt.color = '#e0f2fe';
       txt.align = 'MiddleLeft';
       txt.marginLeft = 6;
-      setCanvas({ bgColor: '#000000', bgOpacity: 0, alignItems: 'FlexStart', justifyContent: 'FlexEnd' });
+      setCanvas((c) => ({ ...c, bgColor: '#000000', bgOpacity: 0, alignItems: 'FlexStart', justifyContent: 'FlexEnd' }));
       setElements([frame, txt]);
       setSelectedId(frame.id);
     } else if (presetId === 'top-alert') {
@@ -305,7 +277,7 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
       sub.font = 'RobotoRegular';
       sub.fontSize = 16;
       sub.color = '#e2e8f0';
-      setCanvas({ bgColor: '#000000', bgOpacity: 0, alignItems: 'Center', justifyContent: 'FlexStart' });
+      setCanvas((c) => ({ ...c, bgColor: '#000000', bgOpacity: 0, alignItems: 'Center', justifyContent: 'FlexStart' }));
       setElements([frame, title, sub]);
       setSelectedId(frame.id);
     } else if (presetId === 'corner-status') {
@@ -333,7 +305,7 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
       body.fontSize = 15;
       body.color = '#f1f5f9';
       body.align = 'UpperLeft';
-      setCanvas({ bgColor: '#000000', bgOpacity: 0, alignItems: 'FlexStart', justifyContent: 'FlexStart' });
+      setCanvas((c) => ({ ...c, bgColor: '#000000', bgOpacity: 0, alignItems: 'FlexStart', justifyContent: 'FlexStart' }));
       setElements([frame, title, body]);
       setSelectedId(frame.id);
     }
@@ -562,20 +534,6 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
           }`}
           style={{ ...sharedStyle, alignItems: frameAlignCss, justifyContent: frameJustifyCss }}
         >
-          {el.text && (
-            <span
-              style={{
-                color: el.color,
-                fontFamily: "'IBM Plex Sans', Roboto, sans-serif",
-                fontWeight: fontMeta.weight,
-                fontSize: `${el.fontSize}px`,
-                whiteSpace: el.textWrap === false ? 'nowrap' : 'pre-wrap',
-                overflowWrap: 'anywhere',
-              }}
-            >
-              {renderRichTextPreview(samplePreview ? applySampleTokens(el.text) : el.text)}
-            </span>
-          )}
           {children.map((child) => renderPreviewElement(child))}
         </div>
       );
@@ -1077,9 +1035,48 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
                 )}
                 {selected.kind === 'text' && (
                   <>
+                    <div className="space-y-1">
+                      <span className="text-[9.5px] uppercase tracking-wide text-[var(--text-muted)]">RichText Formatting</span>
+                      <div className="flex flex-wrap gap-1">
+                        {RICH_TEXT_PRESETS.filter((p) => !p.tmpOnly).map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            title={p.title}
+                            onClick={() => {
+                              const ta = textAreaRef.current;
+                              const cur = selected.text || '';
+                              const res = wrapSelectionWithTag(
+                                cur,
+                                ta?.selectionStart ?? cur.length,
+                                ta?.selectionEnd ?? cur.length,
+                                p.open,
+                                p.close,
+                              );
+                              updateEl(selected.id, { text: res.value });
+                              requestAnimationFrame(() => {
+                                if (textAreaRef.current) {
+                                  textAreaRef.current.focus();
+                                  textAreaRef.current.setSelectionRange(res.selectionStart, res.selectionEnd);
+                                }
+                              });
+                            }}
+                            className="h-5 px-1.5 text-[9.5px] font-medium rounded-[2px] border border-[var(--border-main)] bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] hover:border-[#38bdf8]/60 text-[var(--text-main)]"
+                          >
+                            {p.label}
+                          </button>
+                        ))}
+                      </div>
+                      {hasTmpOnlyTags(selected.text || '') && (
+                        <div className="text-[9.5px] text-amber-400">
+                          Note: &lt;align&gt;, &lt;voffset&gt;, &lt;pos&gt;, and &lt;space&gt; are TextMeshPro-only (hints/broadcasts) and may not work in DisplayKit UI Toolkit Text.
+                        </div>
+                      )}
+                    </div>
                     <label className="block space-y-1">
                       <span className="text-[var(--text-muted)]">Text</span>
                       <textarea
+                        ref={textAreaRef}
                         rows={2}
                         value={selected.text}
                         onChange={(e) => updateEl(selected.id, { text: e.target.value })}

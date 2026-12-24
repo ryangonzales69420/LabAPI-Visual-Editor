@@ -18,6 +18,7 @@ import { DEFAULT_MAPPINGS } from '../data/mappings';
 import type { BlockNode, ProjectState } from '../types/blocks';
 import { buildKitFiles } from './exportKit';
 import { generatePluginCode, getEditorBrandName } from './generator';
+import { hasTmpOnlyTags, parseRichTextSegments, wrapSelectionWithTag } from './richText';
 import { DEFAULT_SETTINGS, mergeSettings, normalizeBlockTree } from './state';
 
 function makeProject(scripts: BlockNode[], name = 'TestPlugin'): ProjectState {
@@ -284,12 +285,12 @@ test('actGiveCustomItem handles firearm, jailbird, charge, keycard, and glowInte
   spawn.body = [gun, jb, radio, kc];
 
   const labRes = generatePluginCode(makeProject([spawn]), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
-  assert.ok(labRes.code.includes('SetCustomItemGlowConfig("op_gun", true, "#38bdf8", 5.5f, 6f);'));
+  assert.ok(labRes.code.includes('SetCustomItemGlowConfig("op_gun", true, "#38bdf8", 5.5f, 6f, "event", 3f);'));
   assert.ok(labRes.code.includes('ApplyFirearmSettings('));
   assert.ok(labRes.code.includes('ApplyJailbirdSettings(p, given, true, true, 0);'));
   assert.ok(labRes.code.includes('ApplyChargeSettings(given, 0.45f);'));
   assert.ok(labRes.code.includes('GiveCustomKeycardSafe('));
-  assert.ok(labRes.code.includes('SetCustomItemGlowConfig("op_card", true, "#38bdf8", 2.5f, 3f);'));
+  assert.ok(labRes.code.includes('SetCustomItemGlowConfig("op_card", true, "#38bdf8", 2.5f, 3f, "event", 3f);'));
   assert.deepEqual(findStaticInstanceFieldLeaks(labRes.code), []);
 });
 
@@ -554,3 +555,187 @@ test('target placeholders, stamina multiplier errors, divider/progress removal, 
   assert.ok(res.diagnostics.some((d) => d.severity === 'error' && d.message.includes('StaminaRegenMultiplier')));
 });
 
+test('specialHit uses ev.Player (victim) so attacker == player never dead-returns, and markText catches [targetPlayer]-only strings', () => {
+  assert.equal(DEFAULT_MAPPINGS.labapi.events.specialHit.playerExpr, 'ev.Player');
+
+  const hit = createBlock('evSpecialItem');
+  hit.values.item = 'Jailbird';
+  hit.values.action = 'hit';
+  const bc = createBlock('actBroadcast');
+  bc.values.target = 'attacker';
+  bc.values.message = 'You hit [targetPlayer]!';
+  hit.body = [bc];
+
+  const res = generatePluginCode(makeProject([hit]), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
+  assert.ok(res.code.includes('Player player = ev.Player;'));
+  assert.ok(res.code.includes('Player attacker = ev.Attacker;'));
+  assert.ok(res.code.includes('private string FormatDynamicText('));
+  assert.ok(res.code.includes('FormatDynamicText("You hit [targetPlayer]!"'));
+});
+
+test('ctlForEach supports new sources, target, filter, excludeSelf, limit, order, playerless warning, and ctlWait capture', () => {
+  const rs = createBlock('evRoundLifecycle');
+  const badFx = createBlock('ctlForEach');
+  badFx.values.source = 'playerEffects';
+  badFx.values.target = 'eventPlayer';
+  const roomLoop = createBlock('ctlForEach');
+  roomLoop.values.source = 'rooms';
+  roomLoop.values.filterText = 'Lcz';
+  roomLoop.values.limit = 5;
+  roomLoop.values.order = 'reverse';
+  const wait = createBlock('ctlWait');
+  wait.values.seconds = 1;
+  const log = createBlock('actDebugLog');
+  log.values.message = 'Room [loopItem]';
+  wait.body = [log];
+  roomLoop.body = [wait];
+
+  const ev = createBlock('evPlayerLifecycle');
+  const itemLoop = createBlock('ctlForEach');
+  itemLoop.values.source = 'playerItems';
+  itemLoop.values.target = 'wholeServer';
+  itemLoop.values.excludeSelf = true;
+  itemLoop.values.order = 'random';
+  const doorLoop = createBlock('ctlForEach');
+  doorLoop.values.source = 'doors';
+  const pkLoop = createBlock('ctlForEach');
+  pkLoop.values.source = 'pickups';
+  ev.body = [itemLoop, doorLoop, pkLoop];
+  rs.body = [badFx, roomLoop];
+
+  const res = generatePluginCode(makeProject([rs, ev]), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
+  assert.ok(res.diagnostics.some((d) => d.severity === 'warning' && d.message.includes('playerless event')));
+  assert.ok(res.code.includes('Room.List'));
+  assert.ok(res.code.includes('Door.List'));
+  assert.ok(res.code.includes('Pickup.List'));
+  assert.ok(res.code.includes('.Reverse();'));
+  assert.ok(res.code.includes('OrderBy(_ => _rng.Next())'));
+  assert.ok(res.code.includes('if (_idx_'));
+  assert.ok(res.code.includes('_loopItem = _wt_'));
+  assert.ok(res.code.includes('LabApi.Features.Console.Logger.Info('));
+});
+
+test('ctlIf supports NOT, AND/OR compound conditions, playerTeam, roundActive, warheadActive, and deconActive', () => {
+  const ev = createBlock('evPlayerLifecycle');
+  const cond = createBlock('ctlIf');
+  cond.values.condMode = 'playerTeam';
+  cond.values.team = 'FoundationForces';
+  cond.values.negate = true;
+  cond.values.secondJoin = 'and';
+  cond.values.secondCondMode = 'warheadActive';
+  const br = createElseIfBranch();
+  br.condMode = 'roundActive';
+  br.secondJoin = 'or';
+  br.secondCondMode = 'deconActive';
+  cond.elseIfs = [br];
+  ev.body = [cond];
+
+  const res = generatePluginCode(makeProject([ev]), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
+  assert.ok(res.code.includes('(!'));
+  assert.ok(res.code.includes('&& Warhead.IsDetonationInProgress'));
+  assert.ok(res.code.includes('(Round.IsRoundStarted || ((int)Decontamination.Status >= 2))'));
+});
+
+test('ctlLoop supports start, step, and variable count', () => {
+  const ev = createBlock('evRoundLifecycle');
+  const lp = createBlock('ctlLoop');
+  lp.values.countSource = 'variable';
+  lp.values.countVar = 'waves';
+  lp.values.start = 10;
+  lp.values.step = 5;
+  ev.body = [lp];
+
+  const res = generatePluginCode(makeProject([ev]), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
+  assert.ok(res.code.includes('Math.Max(0, Math.Min(500, (int)v_waves))'));
+  assert.ok(res.code.includes('10 + ('));
+  assert.ok(res.code.includes('* 5)'));
+});
+
+test('actCassie emits pitch_, yield_, custom subtitles, subtitle off, and strips yield_ in CleanCassieSubtitle', () => {
+  const ev = createBlock('evRoundLifecycle');
+  const c1 = createBlock('actCassie');
+  c1.values.message = 'ALERT . jam_050_2 .g2';
+  c1.values.pitch = 0.8;
+  c1.values.yieldSeconds = 1.5;
+  c1.values.subtitleMode = 'custom';
+  c1.values.customSubtitle = '<b>Facility Alert</b>';
+  const c2 = createBlock('actCassie');
+  c2.values.message = 'SILENT TEST';
+  c2.values.subtitleMode = 'off';
+  ev.body = [c1, c2];
+
+  const res = generatePluginCode(makeProject([ev]), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
+  assert.ok(res.code.includes('"yield_1.5 pitch_0.8 " +'));
+  assert.ok(res.code.includes('yield_[\\d.]+'));
+  assert.ok(res.code.includes('"<b>Facility Alert</b>"'));
+  assert.ok(res.code.includes('TrySendCassie("SILENT TEST", true, false, null);'));
+});
+
+test('actAssignCustomClass applies stats/effect, runs customRoleAssigned inside apply(), and registers auto-clear hooks', () => {
+  const cmd = createBlock('evCommand');
+  const assign = createBlock('actAssignCustomClass');
+  assign.values.classId = 'juggernaut';
+  assign.values.maxHealth = 250;
+  assign.values.ahp = 50;
+  assign.values.hume = 30;
+  assign.values.scale = 1.15;
+  assign.values.effect = 'DamageReduction';
+  assign.values.effectIntensity = 40;
+  assign.values.effectDuration = 0;
+  assign.values.clearOnDeath = true;
+  assign.values.clearOnRoleChange = true;
+  cmd.body = [assign];
+
+  const onAssigned = createBlock('evPlayerLifecycle');
+  onAssigned.values.event = 'customRoleAssigned';
+  onAssigned.values.customRoleId = 'juggernaut';
+  const log = createBlock('actDebugLog');
+  log.values.message = 'ASSIGNED_OK';
+  onAssigned.body = [log];
+
+  const res = generatePluginCode(makeProject([cmd, onAssigned]), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
+  const applyIdx = res.code.indexOf('Action apply = () =>');
+  const assignedIdx = res.code.indexOf('ASSIGNED_OK');
+  const setRoleIdx = res.code.indexOf('player.SetRole(baseRole);');
+  assert.ok(applyIdx > 0 && assignedIdx > applyIdx && setRoleIdx > assignedIdx, 'customRoleAssigned must run inside apply() before SetRole dispatch');
+  assert.ok(res.code.includes('player.MaxHealth = maxHealth;'));
+  assert.ok(res.code.includes('player.ArtificialHealth = ahp;'));
+  assert.ok(res.code.includes('player.HumeShield = hume;'));
+  assert.ok(res.code.includes('_assigningCustomClass.Add(pid);'));
+  assert.ok(res.code.includes('PlayerEvents.Death += OnAutoCustomRoleDeath;'));
+  assert.ok(res.code.includes('PlayerEvents.ChangedRole += OnAutoCustomRoleChangedRole;'));
+});
+
+test('evKeybind emits a warning diagnostic (not error) for SCP:SL 15.0, and glow supports event vs interval mode', () => {
+  const kb = createBlock('evKeybind');
+  kb.values.settingId = 321;
+  const gEvent = createBlock('actSetItemGlow');
+  gEvent.values.customId = 'ev_item';
+  gEvent.values.glowMode = 'event';
+  const gInt = createBlock('actSetItemGlow');
+  gInt.values.customId = 'int_item';
+  gInt.values.glowMode = 'interval';
+  gInt.values.glowRefreshRate = 5;
+  kb.body = [gEvent, gInt];
+
+  const res = generatePluginCode(makeProject([kb]), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
+  assert.equal(res.diagnostics.filter((d) => d.severity === 'error').length, 0);
+  assert.ok(res.diagnostics.some((d) => d.severity === 'warning' && d.message.includes('15.0')));
+  assert.ok(res.code.includes('PlayerEvents.Joined += OnAutoItemGlowPlayerJoined;'));
+  assert.ok(res.code.includes('SetCustomItemGlowConfig("ev_item", true, "#38bdf8", 2.5f, 3.5f, "event", 3f);'));
+  assert.ok(res.code.includes('SetCustomItemGlowConfig("int_item", true, "#38bdf8", 2.5f, 3.5f, "interval", 5f);'));
+  assert.ok(res.code.includes('_glowRefreshSeconds = 3f;') || res.code.includes('_glowRefreshSeconds = 5f;'));
+});
+
+test('richText helper parses formatting tags safely and wraps selection cleanly', () => {
+  const segs = parseRichTextSegments('<b><color=#FF4D4D><u>Alert</u></color></b><br><mark=#F59E0B44><s>Old</s></mark>');
+  assert.ok(segs.some((s) => s.text === 'Alert' && s.style.bold && s.style.underline && s.style.color === '#ff4d4d'));
+  assert.ok(segs.some((s) => s.isBreak));
+  assert.ok(segs.some((s) => s.text === 'Old' && s.style.strike && s.style.mark === '#f59e0b44'));
+  assert.equal(hasTmpOnlyTags('<align=center>Hi</align>'), true);
+  assert.equal(hasTmpOnlyTags('<b>Hi</b>'), false);
+  const wrapped = wrapSelectionWithTag('Hello world', 6, 11, '<b>', '</b>');
+  assert.equal(wrapped.value, 'Hello <b>world</b>');
+  assert.equal(wrapped.selectionStart, 9);
+  assert.equal(wrapped.selectionEnd, 14);
+});

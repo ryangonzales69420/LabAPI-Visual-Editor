@@ -48,8 +48,28 @@ export const LABAPI_API_NOTES: LabApiReferenceNote[] = [
   },
   {
     area: 'Warhead & Decontamination',
+    status: 'caveat',
+    summary: 'Uses Warhead.Start/Stop/Detonate/IsLocked/DetonationTime and Decontamination.Status. Note: Decontamination "start" casts (DecontaminationStatus)2 directly because exact enum member names vary across minor builds.',
+  },
+  {
+    area: 'Keybinds (Server-Specific)',
+    status: 'caveat',
+    summary: 'In SCP:SL 15.0 the new UI has the Server-Specific settings tab greyed out, so players cannot bind or change server keybindings in-game. Emits a warning diagnostic (not a blocking error).',
+  },
+  {
+    area: 'Item Outlines',
+    status: 'caveat',
+    summary: 'Effects.Outlines.OutlineEffect only supports color and thickness (no world distance range). Prefer Event-based sync (PickupCreated, DroppedItem, and PlayerEvents.Joined) over periodic polling.',
+  },
+  {
+    area: 'Custom Classes',
     status: 'verified',
-    summary: 'Uses Warhead.Start/Stop/Detonate/IsLocked/DetonationTime and Decontamination.Status (DecontaminationStatus).',
+    summary: 'On Custom Class Assigned runs inside the delayed apply() step after loadout, health/AHP/Hume, stamina, scale, effects, and teleport finish. Auto-clear hooks respect the assignment guard so SetRole does not wipe the class immediately.',
+  },
+  {
+    area: 'Console Logging',
+    status: 'verified',
+    summary: 'Debug Log uses LabApi.Features.Console.Logger.Info(...) rather than raw ServerConsole.AddLog.',
   },
 ];
 
@@ -223,9 +243,9 @@ export const DEFAULT_MAPPINGS: AllMappings = {
         handler: 'PlayerEvents.Hurt',
         args: 'PlayerHurtEventArgs',
         hasPlayer: true,
-        playerExpr: 'ev.Attacker',
+        playerExpr: 'ev.Player',
         itemExpr: 'ev.Attacker?.CurrentItem?.Type',
-        note: 'Triggers when an attacker hurts someone while holding the selected special item.',
+        note: 'eventPlayer is the victim (ev.Player); use the Attacker target for the shooter (ev.Attacker). Triggers when an attacker hurts someone while holding the selected special item.',
       },
       specialUsed: {
         handler: 'PlayerEvents.UsedItem',

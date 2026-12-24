@@ -111,28 +111,50 @@ export type CompareOp = '>' | '==' | '<' | '!=' | '>=' | '<=';
 export type IfCondMode =
   | 'compare'
   | 'playerRole'
+  | 'playerTeam'
   | 'playerCustomRole'
   | 'playerFlag'
   | 'itemHeld'
   | 'customItemHeld'
   | 'effectActive'
-  | 'inPlayerGroup';
+  | 'inPlayerGroup'
+  | 'roundActive'
+  | 'warheadActive'
+  | 'deconActive';
 
 export interface ConditionBranch {
   id: string;
   condMode?: IfCondMode;
+  negate?: boolean;
   leftType: OperandSource;
   leftValue: string;
   op: CompareOp;
   rightType: OperandSource;
   rightValue: string;
   role?: string;
+  team?: string;
   customClassId?: string;
   flag?: string;
   item?: string;
   customItemId?: string;
   effect?: string;
   groupName?: string;
+  secondJoin?: 'none' | 'and' | 'or';
+  secondCondMode?: IfCondMode;
+  secondNegate?: boolean;
+  secondLeftType?: OperandSource;
+  secondLeftValue?: string;
+  secondOp?: CompareOp;
+  secondRightType?: OperandSource;
+  secondRightValue?: string;
+  secondRole?: string;
+  secondTeam?: string;
+  secondCustomClassId?: string;
+  secondFlag?: string;
+  secondItem?: string;
+  secondCustomItemId?: string;
+  secondEffect?: string;
+  secondGroupName?: string;
   body: BlockNode[];
 }
 

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -30,6 +30,7 @@ import {
   FF_SCOPES,
   FF_TEAMS,
   FOR_EACH_SOURCES,
+  FOR_EACH_TOKEN_DOCS,
   getItemKind,
   getWeaponAttachmentOptions,
   ITEM_CATALOG,
@@ -69,6 +70,11 @@ import type {
   OperandSource,
   StringSegment,
 } from '../types/blocks';
+import {
+  renderRichTextPreview,
+  RICH_TEXT_PRESETS,
+  wrapSelectionWithTag,
+} from '../utils/richText';
 
 export interface DragPayload {
   kind: 'palette' | 'move';
@@ -156,15 +162,30 @@ const SmartTextInput: React.FC<{
   placeholder?: string;
   segments?: StringSegment[];
   advanced?: boolean;
+  richText?: boolean;
+  showAdvanced?: boolean;
   onChangeValue: (val: string) => void;
-  onToggleAdvanced: (enabled: boolean) => void;
-  onChangeSegments: (segments: StringSegment[]) => void;
-}> = ({ value, placeholder, segments = [], advanced = false, onChangeValue, onToggleAdvanced, onChangeSegments }) => {
+  onToggleAdvanced?: (enabled: boolean) => void;
+  onChangeSegments?: (segments: StringSegment[]) => void;
+}> = ({
+  value,
+  placeholder,
+  segments = [],
+  advanced = false,
+  richText = true,
+  showAdvanced = true,
+  onChangeValue,
+  onToggleAdvanced,
+  onChangeSegments,
+}) => {
   const [activeTarget, setActiveTarget] = useState<{ id: string; field: 'text' | 'thenText' | 'elseText' } | null>(null);
+  const [showPreview, setShowPreview] = useState(false);
+  const [showTags, setShowTags] = useState(false);
+  const mainInputRef = useRef<HTMLInputElement | null>(null);
   const addText = () =>
-    onChangeSegments([...segments, { id: `seg_${Date.now()}_${Math.random()}`, kind: 'text', text: '' }]);
+    onChangeSegments?.([...segments, { id: `seg_${Date.now()}_${Math.random()}`, kind: 'text', text: '' }]);
   const addIfElse = () =>
-    onChangeSegments([
+    onChangeSegments?.([
       ...segments,
       {
         id: `seg_${Date.now()}_${Math.random()}`,
@@ -179,8 +200,8 @@ const SmartTextInput: React.FC<{
       },
     ]);
   const updateSeg = (id: string, patch: Partial<StringSegment>) =>
-    onChangeSegments(segments.map((s) => (s.id === id ? { ...s, ...patch } : s)));
-  const removeSeg = (id: string) => onChangeSegments(segments.filter((s) => s.id !== id));
+    onChangeSegments?.(segments.map((s) => (s.id === id ? { ...s, ...patch } : s)));
+  const removeSeg = (id: string) => onChangeSegments?.(segments.filter((s) => s.id !== id));
   const insertPlaceholder = (token: string) => {
     if (activeTarget) {
       const targetSeg = segments.find((s) => s.id === activeTarget.id);
@@ -194,14 +215,41 @@ const SmartTextInput: React.FC<{
     if (lastText) {
       updateSeg(lastText.id, { text: (lastText.text || '') + token });
     } else {
-      onChangeSegments([...segments, { id: `seg_${Date.now()}_${Math.random()}`, kind: 'text', text: token }]);
+      onChangeSegments?.([...segments, { id: `seg_${Date.now()}_${Math.random()}`, kind: 'text', text: token }]);
     }
   };
+  const applyRichTag = (open: string, close: string) => {
+    if (advanced) {
+      insertPlaceholder(`${open}${close}`);
+      return;
+    }
+    const el = mainInputRef.current;
+    const res = wrapSelectionWithTag(
+      value,
+      el?.selectionStart ?? value.length,
+      el?.selectionEnd ?? value.length,
+      open,
+      close,
+    );
+    onChangeValue(res.value);
+    requestAnimationFrame(() => {
+      if (mainInputRef.current) {
+        mainInputRef.current.focus();
+        mainInputRef.current.setSelectionRange(res.selectionStart, res.selectionEnd);
+      }
+    });
+  };
+  const previewSource = advanced
+    ? segments
+        .map((s) => (s.kind === 'ifElse' ? s.thenText || '' : s.text || ''))
+        .join('')
+    : value;
 
   return (
     <div className="space-y-1.5 w-full">
       <div className="flex items-center gap-1">
         <input
+          ref={mainInputRef}
           type="text"
           value={value}
           disabled={advanced}
@@ -209,25 +257,79 @@ const SmartTextInput: React.FC<{
           onChange={(e) => onChangeValue(e.target.value)}
           className={`${inputCls} flex-1 min-w-[160px] ${advanced ? 'opacity-45' : ''}`}
         />
-        <button
-          type="button"
-          onClick={() => {
-            if (!advanced && segments.length === 0) {
-              onChangeSegments([{ id: `seg_${Date.now()}`, kind: 'text', text: value }]);
-            }
-            onToggleAdvanced(!advanced);
-          }}
-          className={`inline-flex items-center gap-1 h-6 px-2 text-[10.5px] rounded-[2px] border shrink-0 ${
-            advanced
-              ? 'bg-amber-500/15 border-[var(--accent)] text-[var(--accent)]'
-              : 'bg-[var(--bg-card)] border-[var(--border-main)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]'
-          }`}
-          title="Toggle inline IF/ELSE text segments"
-        >
-          <SlidersHorizontal className="w-2.5 h-2.5" />
-          Advanced
-        </button>
+        {richText && (
+          <>
+            <button
+              type="button"
+              onClick={() => setShowTags((v) => !v)}
+              className={`inline-flex items-center h-6 px-1.5 text-[10px] rounded-[2px] border shrink-0 font-mono ${
+                showTags
+                  ? 'bg-sky-500/15 border-sky-500/60 text-sky-400'
+                  : 'bg-[var(--bg-card)] border-[var(--border-main)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]'
+              }`}
+              title="Toggle RichText tag toolbar"
+            >
+              &lt;B&gt;
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowPreview((v) => !v)}
+              className={`inline-flex items-center h-6 px-1.5 text-[10px] rounded-[2px] border shrink-0 ${
+                showPreview
+                  ? 'bg-emerald-500/15 border-emerald-500/60 text-emerald-400'
+                  : 'bg-[var(--bg-card)] border-[var(--border-main)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]'
+              }`}
+              title="Toggle live RichText preview with sample placeholders"
+            >
+              Preview
+            </button>
+          </>
+        )}
+        {showAdvanced && (
+          <button
+            type="button"
+            onClick={() => {
+              if (!advanced && segments.length === 0) {
+                onChangeSegments?.([{ id: `seg_${Date.now()}`, kind: 'text', text: value }]);
+              }
+              onToggleAdvanced?.(!advanced);
+            }}
+            className={`inline-flex items-center gap-1 h-6 px-2 text-[10.5px] rounded-[2px] border shrink-0 ${
+              advanced
+                ? 'bg-amber-500/15 border-[var(--accent)] text-[var(--accent)]'
+                : 'bg-[var(--bg-card)] border-[var(--border-main)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]'
+            }`}
+            title="Toggle inline IF/ELSE text segments"
+          >
+            <SlidersHorizontal className="w-2.5 h-2.5" />
+            Advanced
+          </button>
+        )}
       </div>
+      {richText && showTags && (
+        <div className="flex flex-wrap gap-1 p-1.5 bg-[var(--bg-nested)] border border-[var(--border-subtle)] rounded-[2px]">
+          {RICH_TEXT_PRESETS.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              title={p.title}
+              onClick={() => applyRichTag(p.open, p.close)}
+              className={`h-5 px-1.5 text-[9.5px] rounded-[2px] border ${
+                p.tmpOnly
+                  ? 'border-amber-500/30 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
+                  : 'border-[var(--border-main)] bg-[var(--bg-card)] text-[var(--text-main)] hover:bg-[var(--bg-hover)] hover:border-[#38bdf8]/60'
+              }`}
+            >
+              {p.label}
+            </button>
+          ))}
+        </div>
+      )}
+      {richText && showPreview && (
+        <div className="px-2 py-1.5 rounded-[2px] bg-[#090d16] border border-[var(--border-subtle)] text-[12px] text-white leading-snug break-words">
+          {previewSource ? renderRichTextPreview(previewSource, { samplePlaceholders: true }) : <span className="text-[var(--text-muted)] italic">Empty text</span>}
+        </div>
+      )}
       {advanced && (
         <div className="p-2 bg-[var(--bg-nested)] border border-[var(--border-subtle)] rounded-[2px] space-y-1.5">
           {segments.map((seg, i) => (
@@ -427,12 +529,14 @@ const FirearmFields: React.FC<{
 
 const IfConditionControls: React.FC<{
   condMode: IfCondMode;
+  negate?: boolean;
   leftType: OperandSource;
   leftValue: string;
   op: CompareOp;
   rightType: OperandSource;
   rightValue: string;
   role?: string;
+  team?: string;
   customClassId?: string;
   flag?: string;
   item?: string;
@@ -442,12 +546,14 @@ const IfConditionControls: React.FC<{
   onChange: (patch: Partial<ConditionBranch>) => void;
 }> = ({
   condMode,
+  negate,
   leftType,
   leftValue,
   op,
   rightType,
   rightValue,
   role,
+  team,
   customClassId,
   flag,
   item,
@@ -457,15 +563,31 @@ const IfConditionControls: React.FC<{
   onChange,
 }) => (
   <>
+    <button
+      type="button"
+      onClick={() => onChange({ negate: !negate })}
+      className={`h-6 px-1.5 text-[10px] font-semibold rounded-[2px] border ${
+        negate
+          ? 'bg-rose-500/20 border-rose-500/60 text-rose-400'
+          : 'bg-[var(--bg-card)] border-[var(--border-main)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]'
+      }`}
+      title="Negate this condition (NOT)"
+    >
+      NOT
+    </button>
     <select value={condMode} onChange={(e) => onChange({ condMode: e.target.value as IfCondMode })} className={selectCls}>
       <option value="compare">Compare values</option>
       <option value="playerRole">Player role is</option>
+      <option value="playerTeam">Player team is</option>
       <option value="playerCustomRole">Player custom role is</option>
       <option value="playerFlag">Player flag is</option>
       <option value="itemHeld">Holding item</option>
       <option value="customItemHeld">Holding custom item ID</option>
       <option value="effectActive">Effect is active</option>
       <option value="inPlayerGroup">Player is in group</option>
+      <option value="roundActive">Round is active</option>
+      <option value="warheadActive">Warhead countdown active</option>
+      <option value="deconActive">LCZ decontamination active</option>
     </select>
     {condMode === 'compare' && (
       <OperandRow
@@ -480,6 +602,11 @@ const IfConditionControls: React.FC<{
     {condMode === 'playerRole' && (
       <select value={role || 'ClassD'} onChange={(e) => onChange({ role: e.target.value })} className={selectCls}>
         {ROLES.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
+      </select>
+    )}
+    {condMode === 'playerTeam' && (
+      <select value={team || 'FoundationForces'} onChange={(e) => onChange({ team: e.target.value })} className={selectCls}>
+        {FF_TEAMS.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
       </select>
     )}
     {condMode === 'playerCustomRole' && (
@@ -722,21 +849,26 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
                 Allow spectators
               </label>
             </div>
-            <span className="block text-[10px] text-[#0284c7]">
-              Auto-registers a Server-Specific group header &amp; sends to joining players. In-game, players can view/rebind under Pause → Settings → Server-Specific.
+            <span className="block px-2 py-1 rounded-[2px] border border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-300">
+              SCP:SL 15.0 caveat: The new game UI has the Server-Specific settings tab greyed out, so players cannot bind or change server keybindings in-game.
             </span>
           </div>
         );
       case 'evSpecialItem':
         return (
-          <>
+          <div className="w-full flex flex-wrap items-center gap-1.5">
             <select value={String(v.item || 'MicroHID')} onChange={(e) => set({ item: e.target.value })} className={selectCls}>
               {SPECIAL_ITEMS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
             </select>
             <select value={String(v.action || 'fired')} onChange={(e) => set({ action: e.target.value })} className={selectCls}>
               {SPECIAL_ITEM_EVENTS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
             </select>
-          </>
+            {v.action === 'hit' && (
+              <span className="w-full text-[10px] text-[#0284c7]">
+                Event Player = Victim · use Attacker target for the player wielding the item.
+              </span>
+            )}
+          </div>
         );
       case 'evCommand': {
         const allowRA = v.allowRemoteAdmin !== false;
@@ -950,12 +1082,23 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
             {v.glowEnabled && (
               <>
                 <input type="color" value={String(v.glowColor || '#38bdf8')} onChange={(e) => set({ glowColor: e.target.value })} className="w-6 h-5 bg-transparent border border-[#333] cursor-pointer" aria-label="Glow color" />
-                <span className={labelCls}>Intensity</span>
-                <input type="number" step="0.5" min={0.5} max={10} value={Number(v.glowIntensity ?? 3)} onChange={(e) => set({ glowIntensity: Number(e.target.value) })} className={`${inputCls} w-12`} title="Outline thickness / intensity" />
-                <span className={labelCls}>Range</span>
-                <input type="number" step="0.5" min={0.5} max={15} value={Number(v.glowRange ?? 3)} onChange={(e) => set({ glowRange: Number(e.target.value) })} className={`${inputCls} w-12`} title="Range" />
+                <span className={labelCls}>Thickness</span>
+                <input type="number" step="0.5" min={0.5} max={10} value={Number(v.glowIntensity ?? 3)} onChange={(e) => set({ glowIntensity: Number(e.target.value) })} className={`${inputCls} w-12`} title="Outline thickness" />
+                <select value={String(v.glowMode || 'event')} onChange={(e) => set({ glowMode: e.target.value })} className={selectCls} title="Outline sync strategy">
+                  <option value="event">Event-based (no loop)</option>
+                  <option value="interval">Periodic refresh</option>
+                </select>
+                {v.glowMode === 'interval' && (
+                  <>
+                    <span className={labelCls}>Every</span>
+                    <input type="number" step="0.5" min={0.5} max={30} value={Number(v.glowRefreshRate ?? 3)} onChange={(e) => set({ glowRefreshRate: Number(e.target.value) })} className={`${inputCls} w-12`} title="Refresh interval in seconds" />
+                    <span className={labelCls}>s</span>
+                  </>
+                )}
                 <span className="w-full text-[10px] text-[#0284c7]">
-                  Ground pickups auto-refresh every 1.5s while on the ground (stops when empty).
+                  {v.glowMode === 'interval'
+                    ? 'Event-driven + periodic re-sync at your chosen interval while glowing pickups are on the ground.'
+                    : 'Zero idle loop: syncs on PickupCreated, DroppedItem, and PlayerEvents.Joined.'}
                 </span>
               </>
             )}
@@ -992,12 +1135,23 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
               Enabled
             </label>
             <input type="color" value={String(v.glowColor || '#38bdf8')} onChange={(e) => set({ glowColor: e.target.value })} className="w-6 h-5 bg-transparent border border-[#333] cursor-pointer" />
-            <span className={labelCls}>Intensity</span>
-            <input type="number" step="0.5" min={0.1} max={10} value={Number(v.glowIntensity ?? 2.5)} onChange={(e) => set({ glowIntensity: Number(e.target.value) })} className={`${inputCls} w-12`} />
-            <span className={labelCls}>Range</span>
-            <input type="number" step="0.5" min={0.5} max={15} value={Number(v.glowRange ?? 3.5)} onChange={(e) => set({ glowRange: Number(e.target.value) })} className={`${inputCls} w-12`} />
+            <span className={labelCls}>Thickness</span>
+            <input type="number" step="0.5" min={0.5} max={10} value={Number(v.glowIntensity ?? 2.5)} onChange={(e) => set({ glowIntensity: Number(e.target.value) })} className={`${inputCls} w-12`} />
+            <select value={String(v.glowMode || 'event')} onChange={(e) => set({ glowMode: e.target.value })} className={selectCls} title="Outline sync strategy">
+              <option value="event">Event-based (no loop)</option>
+              <option value="interval">Periodic refresh</option>
+            </select>
+            {v.glowMode === 'interval' && (
+              <>
+                <span className={labelCls}>Every</span>
+                <input type="number" step="0.5" min={0.5} max={30} value={Number(v.glowRefreshRate ?? 3)} onChange={(e) => set({ glowRefreshRate: Number(e.target.value) })} className={`${inputCls} w-12`} title="Refresh interval in seconds" />
+                <span className={labelCls}>s</span>
+              </>
+            )}
             <span className="w-full text-[10px] text-[#0284c7]">
-              Ground pickups auto-refresh every 1.5s while on the ground (stops when empty).
+              {v.glowMode === 'interval'
+                ? 'Event-driven + periodic re-sync at your chosen interval while glowing pickups are on the ground.'
+                : 'Zero idle loop: syncs on PickupCreated, DroppedItem, and PlayerEvents.Joined.'}
             </span>
           </>
         );
@@ -1033,6 +1187,41 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
               <label className="inline-flex items-center gap-1 text-[11px] text-[var(--text-main)]">
                 <input type="checkbox" checked={Boolean(v.clearAmmo)} onChange={(e) => set({ clearAmmo: e.target.checked })} />
                 Clear ammo
+              </label>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className={labelCls}>Max HP</span>
+              <input type="number" min={0} max={5000} value={Number(v.maxHealth ?? 0)} onChange={(e) => set({ maxHealth: Number(e.target.value) || 0 })} className={`${inputCls} w-14`} title="0 = keep role default" />
+              <span className={labelCls}>AHP</span>
+              <input type="number" min={0} max={2000} value={Number(v.ahp ?? 0)} onChange={(e) => set({ ahp: Number(e.target.value) || 0 })} className={`${inputCls} w-12`} />
+              <span className={labelCls}>Hume</span>
+              <input type="number" min={0} max={2000} value={Number(v.hume ?? 0)} onChange={(e) => set({ hume: Number(e.target.value) || 0 })} className={`${inputCls} w-12`} />
+              <span className={labelCls}>Stamina %</span>
+              <input type="number" min={0} max={100} value={Number(v.stamina ?? 100)} onChange={(e) => set({ stamina: Number(e.target.value) })} className={`${inputCls} w-12`} />
+              <span className={labelCls}>Scale</span>
+              <input type="number" step="0.1" min={0.2} max={3} value={Number(v.scale ?? 1)} onChange={(e) => set({ scale: Number(e.target.value) || 1 })} className={`${inputCls} w-12`} />
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-main)]">
+              <span className={labelCls}>Effect</span>
+              <select value={String(v.effect || '')} onChange={(e) => set({ effect: e.target.value })} className={selectCls}>
+                <option value="">None</option>
+                {EFFECTS.map((ef) => <option key={ef} value={ef}>{ef}</option>)}
+              </select>
+              {Boolean(v.effect) && (
+                <>
+                  <span className={labelCls}>Int</span>
+                  <input type="number" min={1} max={255} value={Number(v.effectIntensity ?? 10)} onChange={(e) => set({ effectIntensity: Number(e.target.value) || 10 })} className={`${inputCls} w-11`} />
+                  <span className={labelCls}>Dur(s)</span>
+                  <input type="number" min={0} max={600} value={Number(v.effectDuration ?? 0)} onChange={(e) => set({ effectDuration: Number(e.target.value) || 0 })} className={`${inputCls} w-12`} title="0 = permanent until removed" />
+                </>
+              )}
+              <label className="inline-flex items-center gap-1 ml-1">
+                <input type="checkbox" checked={v.clearOnDeath !== false} onChange={(e) => set({ clearOnDeath: e.target.checked })} />
+                Clear on death
+              </label>
+              <label className="inline-flex items-center gap-1">
+                <input type="checkbox" checked={v.clearOnRoleChange !== false} onChange={(e) => set({ clearOnRoleChange: e.target.checked })} />
+                Clear on role change
               </label>
             </div>
           </div>
@@ -1353,7 +1542,20 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
             <span className="text-[10px] text-[var(--text-muted)]">{Number(v.amount ?? 0) === 0 ? '(all)' : ''}</span>
           </>
         );
-      case 'actCassie':
+      case 'actCassie': {
+        const legacySub = v.subtitles === false ? 'off' : 'auto';
+        const subMode = String(v.subtitleMode || legacySub);
+        const pitchVal = Number(v.pitch ?? 1);
+        const yieldVal = Number(v.yieldSeconds ?? 0);
+        const insertCassieTag = (tok: string) => {
+          const cur = String(v.message || '');
+          set({ message: cur && !cur.endsWith(' ') ? `${cur} ${tok}` : `${cur}${tok}` });
+        };
+        const previewMsg = [
+          yieldVal > 0.01 ? `yield_${Number(yieldVal.toFixed(2))}` : '',
+          Math.abs(pitchVal - 1) > 0.01 ? `pitch_${Number(pitchVal.toFixed(2))}` : '',
+          String(v.message || ''),
+        ].filter(Boolean).join(' ');
         return (
           <div className="w-full space-y-1.5">
             <SmartTextInput
@@ -1361,22 +1563,67 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
               placeholder="CASSIE announcement..."
               segments={node.segments}
               advanced={Boolean(node.advancedText)}
+              richText={false}
               onChangeValue={(message) => set({ message })}
               onToggleAdvanced={(en) => onToggleAdvancedText?.(node.id, en)}
               onChangeSegments={(segs) => onUpdateSegments?.(node.id, segs)}
             />
-            <div className="flex items-center gap-3 text-[11px] text-[var(--text-main)]">
+            <div className="flex flex-wrap items-center gap-1">
+              <span className="text-[9.5px] uppercase text-[var(--text-muted)] mr-0.5">Tags:</span>
+              {[
+                { label: 'Pause (.)', tok: '.' },
+                { label: 'yield_1', tok: 'yield_1' },
+                { label: 'pitch_0.8', tok: 'pitch_0.8' },
+                { label: 'pitch_1.3', tok: 'pitch_1.3' },
+                { label: 'jam_050_2', tok: 'jam_050_2' },
+                { label: '.g1', tok: '.g1' },
+                { label: '.g3', tok: '.g3' },
+                { label: '.g6', tok: '.g6' },
+              ].map((t) => (
+                <button
+                  key={t.label}
+                  type="button"
+                  onClick={() => insertCassieTag(t.tok)}
+                  className="h-5 px-1.5 text-[9.5px] font-mono rounded-[2px] border border-[var(--border-main)] bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] text-[var(--text-main)]"
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-main)]">
+              <span className={labelCls}>Pitch</span>
+              <input type="number" step="0.1" min={0.1} max={3} value={pitchVal} onChange={(e) => set({ pitch: Number(e.target.value) || 1 })} className={`${inputCls} w-14`} />
+              <span className={labelCls}>Yield (s)</span>
+              <input type="number" step="0.25" min={0} max={30} value={yieldVal} onChange={(e) => set({ yieldSeconds: Number(e.target.value) || 0 })} className={`${inputCls} w-14`} title="Prepend yield_X pause before speech" />
               <label className="inline-flex items-center gap-1">
                 <input type="checkbox" checked={Boolean(v.noisy)} onChange={(e) => set({ noisy: e.target.checked })} />
                 Noisy / Glitch
               </label>
-              <label className="inline-flex items-center gap-1">
-                <input type="checkbox" checked={Boolean(v.subtitles)} onChange={(e) => set({ subtitles: e.target.checked })} />
-                Subtitles
-              </label>
+              <span className={labelCls}>Subtitles</span>
+              <select value={subMode} onChange={(e) => set({ subtitleMode: e.target.value, subtitles: e.target.value !== 'off' })} className={selectCls}>
+                <option value="auto">Auto (stripped tags)</option>
+                <option value="custom">Custom text</option>
+                <option value="off">Off</option>
+              </select>
+            </div>
+            {subMode === 'custom' && (
+              <div className="space-y-1">
+                <span className="text-[10px] text-[var(--text-muted)]">Custom Subtitle (supports RichText &amp; placeholders)</span>
+                <SmartTextInput
+                  value={String(v.customSubtitle || '')}
+                  placeholder="Subtitle shown to players..."
+                  richText={true}
+                  showAdvanced={false}
+                  onChangeValue={(customSubtitle) => set({ customSubtitle })}
+                />
+              </div>
+            )}
+            <div className="text-[10px] font-mono text-[var(--text-muted)] truncate" title={previewMsg}>
+              Sent: {previewMsg}
             </div>
           </div>
         );
+      }
       case 'actClearCassie':
         return <span className="text-[11px] text-[var(--text-muted)]">Stops and clears queued announcements</span>;
       case 'actLights':
@@ -1415,35 +1662,81 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
       // Logic
       case 'ctlIf': {
         const mode = String(v.condMode || 'compare') as IfCondMode;
+        const secondJoin = String(v.secondJoin || 'none');
         return (
-          <div className="flex flex-wrap items-center gap-1.5 w-full">
-            <IfConditionControls
-              condMode={mode}
-              leftType={(v.leftType || 'scpsLeft') as OperandSource}
-              leftValue={String(v.leftValue || '')}
-              op={(v.op || '>') as CompareOp}
-              rightType={(v.rightType || 'literal') as OperandSource}
-              rightValue={String(v.rightValue || '0')}
-              role={String(v.role || 'ClassD')}
-              customClassId={String(v.customClassId || '')}
-              flag={String(v.flag || 'IsHuman')}
-              item={String(v.item || 'KeycardO5')}
-              customItemId={String(v.customItemId || '')}
-              effect={String(v.effect || 'MovementBoost')}
-              groupName={String(v.groupName || 'temp1')}
-              onChange={(patch) => set(patch as Record<string, string | number | boolean>)}
-            />
-            <button
-              type="button"
-              onClick={() => onAddElseIf(node.id)}
-              className="inline-flex items-center gap-1 h-6 px-1.5 text-[10.5px] rounded-[2px] border border-[#5c9189]/50 bg-[#5c9189]/15 hover:bg-[#5c9189]/25 text-[#447c74] ml-auto"
-            >
-              <Plus className="w-2.5 h-2.5" /> Else If
-            </button>
-            <label className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)]">
-              <input type="checkbox" checked={Boolean(v.useElse)} onChange={(e) => set({ useElse: e.target.checked })} />
-              Else
-            </label>
+          <div className="flex flex-col gap-1.5 w-full">
+            <div className="flex flex-wrap items-center gap-1.5 w-full">
+              <IfConditionControls
+                condMode={mode}
+                negate={Boolean(v.negate)}
+                leftType={(v.leftType || 'scpsLeft') as OperandSource}
+                leftValue={String(v.leftValue || '')}
+                op={(v.op || '>') as CompareOp}
+                rightType={(v.rightType || 'literal') as OperandSource}
+                rightValue={String(v.rightValue || '0')}
+                role={String(v.role || 'ClassD')}
+                team={String(v.team || 'FoundationForces')}
+                customClassId={String(v.customClassId || '')}
+                flag={String(v.flag || 'IsHuman')}
+                item={String(v.item || 'KeycardO5')}
+                customItemId={String(v.customItemId || '')}
+                effect={String(v.effect || 'MovementBoost')}
+                groupName={String(v.groupName || 'temp1')}
+                onChange={(patch) => set(patch as Record<string, string | number | boolean>)}
+              />
+              <select
+                value={secondJoin}
+                onChange={(e) => set({ secondJoin: e.target.value })}
+                className={selectCls}
+                title="Add a compound AND / OR condition"
+              >
+                <option value="none">+ AND/OR</option>
+                <option value="and">AND</option>
+                <option value="or">OR</option>
+              </select>
+              <button
+                type="button"
+                onClick={() => onAddElseIf(node.id)}
+                className="inline-flex items-center gap-1 h-6 px-1.5 text-[10.5px] rounded-[2px] border border-[#5c9189]/50 bg-[#5c9189]/15 hover:bg-[#5c9189]/25 text-[#447c74] ml-auto"
+              >
+                <Plus className="w-2.5 h-2.5" /> Else If
+              </button>
+              <label className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)]">
+                <input type="checkbox" checked={Boolean(v.useElse)} onChange={(e) => set({ useElse: e.target.checked })} />
+                Else
+              </label>
+            </div>
+            {(secondJoin === 'and' || secondJoin === 'or') && (
+              <div className="flex flex-wrap items-center gap-1.5 pl-3 border-l-2 border-[#5c9189]/50">
+                <span className="text-[10px] font-semibold uppercase text-[#447c74]">{secondJoin}</span>
+                <IfConditionControls
+                  condMode={String(v.secondCondMode || 'compare') as IfCondMode}
+                  negate={Boolean(v.secondNegate)}
+                  leftType={(v.secondLeftType || 'humansLeft') as OperandSource}
+                  leftValue={String(v.secondLeftValue || '')}
+                  op={(v.secondOp || '>') as CompareOp}
+                  rightType={(v.secondRightType || 'literal') as OperandSource}
+                  rightValue={String(v.secondRightValue || '0')}
+                  role={String(v.secondRole || 'Scientist')}
+                  team={String(v.secondTeam || 'Scientists')}
+                  customClassId={String(v.secondCustomClassId || '')}
+                  flag={String(v.secondFlag || 'IsAlive')}
+                  item={String(v.secondItem || 'Medkit')}
+                  customItemId={String(v.secondCustomItemId || '')}
+                  effect={String(v.secondEffect || 'MovementBoost')}
+                  groupName={String(v.secondGroupName || 'temp1')}
+                  onChange={(patch) => {
+                    const mapped: Record<string, string | number | boolean> = {};
+                    Object.entries(patch).forEach(([k, val]) => {
+                      if (val === undefined) return;
+                      const secKey = `second${k[0].toUpperCase()}${k.slice(1)}`;
+                      mapped[secKey] = val as string | number | boolean;
+                    });
+                    set(mapped);
+                  }}
+                />
+              </div>
+            )}
           </div>
         );
       }
@@ -1519,29 +1812,70 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
             <label className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)]"><input type="checkbox" checked={Boolean(v.useElse)} onChange={(e) => set({ useElse: e.target.checked })} /> Else</label>
           </>
         );
-      case 'ctlForEach':
+      case 'ctlForEach': {
+        const src = String(v.source || 'playerEffects');
+        const needsTarget = src === 'playerEffects' || src === 'playerItems';
+        const isWorldSource = src === 'rooms' || src === 'doors' || src === 'pickups';
         return (
-          <>
-            <select value={String(v.source || 'playerEffects')} onChange={(e) => set({ source: e.target.value })} className={selectCls}>
-              {FOR_EACH_SOURCES.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
+          <div className="w-full space-y-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <select value={src} onChange={(e) => set({ source: e.target.value })} className={selectCls}>
+                {FOR_EACH_SOURCES.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
+              </select>
+              {needsTarget && renderTargetSelect('eventPlayer')}
+              {src === 'playerGroup' && (
+                <input type="text" value={String(v.groupName || 'temp1')} onChange={(e) => set({ groupName: e.target.value })} placeholder="temp1" className={`${inputCls} w-28 font-mono`} />
+              )}
+              {src === 'customClassPlayers' && (
+                <input type="text" value={String(v.customClassId || '')} onChange={(e) => set({ customClassId: e.target.value })} placeholder="role_id" className={`${inputCls} w-28 font-mono`} />
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-main)]">
+              <span className={labelCls}>Filter</span>
+              <input type="text" value={String(v.filterText || '')} onChange={(e) => set({ filterText: e.target.value })} placeholder="contains..." className={`${inputCls} w-28`} />
+              <span className={labelCls}>Limit</span>
+              <input type="number" min={0} max={500} value={Number(v.limit ?? 0)} onChange={(e) => set({ limit: Number(e.target.value) || 0 })} className={`${inputCls} w-12`} title="0 = no limit" />
+              <span className={labelCls}>Order</span>
+              <select value={String(v.order || 'default')} onChange={(e) => set({ order: e.target.value })} className={selectCls}>
+                <option value="default">Default</option>
+                <option value="reverse">Reverse</option>
+                <option value="random">Random</option>
+              </select>
+              {!isWorldSource && (
+                <label className="inline-flex items-center gap-1">
+                  <input type="checkbox" checked={Boolean(v.excludeSelf)} onChange={(e) => set({ excludeSelf: e.target.checked })} />
+                  Exclude self
+                </label>
+              )}
+            </div>
+            <div className="text-[10px] font-mono text-[#0284c7]">
+              [loopIndex] = 1..N · {FOR_EACH_TOKEN_DOCS[src] || ''}
+            </div>
+          </div>
+        );
+      }
+      case 'ctlLoop': {
+        const countSource = String(v.countSource || 'literal');
+        return (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <select value={countSource} onChange={(e) => set({ countSource: e.target.value })} className={selectCls}>
+              <option value="literal">Count</option>
+              <option value="variable">Variable</option>
             </select>
-            {v.source === 'playerGroup' && (
-              <input type="text" value={String(v.groupName || 'temp1')} onChange={(e) => set({ groupName: e.target.value })} placeholder="temp1" className={`${inputCls} w-28 font-mono`} />
+            {countSource === 'variable' ? (
+              <input type="text" value={String(v.countVar || 'count')} onChange={(e) => set({ countVar: e.target.value })} placeholder="var" className={`${inputCls} w-20 font-mono`} />
+            ) : (
+              <input type="number" min={1} max={500} value={Number(v.count ?? 3)} onChange={(e) => set({ count: Number(e.target.value) })} className={`${inputCls} w-14`} />
             )}
-            {v.source === 'customClassPlayers' && (
-              <input type="text" value={String(v.customClassId || '')} onChange={(e) => set({ customClassId: e.target.value })} placeholder="role_id" className={`${inputCls} w-28 font-mono`} />
-            )}
-          </>
-        );
-      case 'ctlLoop':
-        return (
-          <>
-            <input type="number" min={1} max={500} value={Number(v.count ?? 3)} onChange={(e) => set({ count: Number(e.target.value) })} className={`${inputCls} w-14`} />
-            <span className={labelCls}>times (var</span>
+            <span className={labelCls}>times · start</span>
+            <input type="number" value={Number(v.start ?? 0)} onChange={(e) => set({ start: Number(e.target.value) || 0 })} className={`${inputCls} w-12`} />
+            <span className={labelCls}>step</span>
+            <input type="number" min={1} value={Number(v.step ?? 1)} onChange={(e) => set({ step: Number(e.target.value) || 1 })} className={`${inputCls} w-12`} />
+            <span className={labelCls}>var</span>
             <input type="text" value={String(v.varName || 'i')} onChange={(e) => set({ varName: e.target.value })} className={`${inputCls} w-12 font-mono`} />
-            <span className={labelCls}>)</span>
-          </>
+          </div>
         );
+      }
       case 'ctlWait':
         return (
           <>
@@ -1664,14 +1998,20 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
         );
       case 'actRawHint':
         return (
-          <div className="w-full space-y-1">
+          <div className="w-full space-y-1.5">
             <div className="flex items-center gap-1.5">
               {renderTargetSelect('eventPlayer')}
               <span className={labelCls}>for</span>
               <input type="number" step="0.5" min={0.5} value={Number(v.duration ?? 5)} onChange={(e) => set({ duration: Number(e.target.value) })} className={`${inputCls} w-14`} />
               <span className={labelCls}>s</span>
             </div>
-            <input type="text" value={String(v.markup || '')} onChange={(e) => set({ markup: e.target.value })} className={`${inputCls} w-full font-mono`} />
+            <SmartTextInput
+              value={String(v.markup || '')}
+              placeholder="<align=center><color=#f59e0b>[player]</color></align>"
+              richText={true}
+              showAdvanced={false}
+              onChangeValue={(markup) => set({ markup })}
+            />
           </div>
         );
       default:
@@ -1814,12 +2154,14 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
                   <span className="text-[10.5px] font-semibold uppercase text-[#447c74]">Else If</span>
                   <IfConditionControls
                     condMode={(br.condMode || 'compare') as IfCondMode}
+                    negate={br.negate}
                     leftType={br.leftType}
                     leftValue={br.leftValue}
                     op={br.op}
                     rightType={br.rightType}
                     rightValue={br.rightValue}
                     role={br.role}
+                    team={br.team}
                     customClassId={br.customClassId}
                     flag={br.flag}
                     item={br.item}
@@ -1828,6 +2170,16 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
                     groupName={br.groupName}
                     onChange={(patch) => onUpdateElseIf(node.id, br.id, patch)}
                   />
+                  <select
+                    value={br.secondJoin || 'none'}
+                    onChange={(e) => onUpdateElseIf(node.id, br.id, { secondJoin: e.target.value as 'none' | 'and' | 'or' })}
+                    className={selectCls}
+                    title="Add a compound AND / OR condition"
+                  >
+                    <option value="none">+ AND/OR</option>
+                    <option value="and">AND</option>
+                    <option value="or">OR</option>
+                  </select>
                   <button
                     type="button"
                     aria-label="Remove Else If branch"
@@ -1836,6 +2188,36 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
                   >
                     <Trash2 className="w-3 h-3" />
                   </button>
+                  {(br.secondJoin === 'and' || br.secondJoin === 'or') && (
+                    <div className="w-full flex flex-wrap items-center gap-1.5 pl-3 border-l-2 border-[#5c9189]/50 mt-1">
+                      <span className="text-[10px] font-semibold uppercase text-[#447c74]">{br.secondJoin}</span>
+                      <IfConditionControls
+                        condMode={(br.secondCondMode || 'compare') as IfCondMode}
+                        negate={br.secondNegate}
+                        leftType={(br.secondLeftType || 'humansLeft') as OperandSource}
+                        leftValue={br.secondLeftValue || ''}
+                        op={(br.secondOp || '>') as CompareOp}
+                        rightType={(br.secondRightType || 'literal') as OperandSource}
+                        rightValue={br.secondRightValue || '0'}
+                        role={br.secondRole || 'Scientist'}
+                        team={br.secondTeam || 'Scientists'}
+                        customClassId={br.secondCustomClassId || ''}
+                        flag={br.secondFlag || 'IsAlive'}
+                        item={br.secondItem || 'Medkit'}
+                        customItemId={br.secondCustomItemId || ''}
+                        effect={br.secondEffect || 'MovementBoost'}
+                        groupName={br.secondGroupName || 'temp1'}
+                        onChange={(patch) => {
+                          const mapped: Partial<ConditionBranch> = {};
+                          Object.entries(patch).forEach(([k, val]) => {
+                            const secKey = `second${k[0].toUpperCase()}${k.slice(1)}` as keyof ConditionBranch;
+                            (mapped as Record<string, unknown>)[secKey] = val;
+                          });
+                          onUpdateElseIf(node.id, br.id, mapped);
+                        }}
+                      />
+                    </div>
+                  )}
                 </div>
                 {renderSlot(br.id, br.body)}
               </div>
