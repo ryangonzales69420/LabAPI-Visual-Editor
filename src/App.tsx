@@ -42,7 +42,9 @@ import { buildKitFiles, createZipBlob, triggerDownload } from './utils/exportKit
 import { generatePluginCode, getEditorBrandName } from './utils/generator';
 import {
   addElseIfInTree,
+  collectProjectVars,
   containsDescendant,
+  findLoopContextForNode,
   DEFAULT_SETTINGS,
   deleteNodeFromTree,
   duplicateSiblingInTree,
@@ -236,7 +238,7 @@ export default function App() {
     commitProject((prev) => {
       if (selectedId) {
         const sel = findNodeById(prev.scripts, selectedId);
-        if (sel && (PALETTE_MAP[sel.type]?.isHat || ['ctlIf', 'ctlIfElseChain', 'ctlIfRole', 'ctlIfFlag', 'ctlIfItemHeld', 'ctlIfEffectActive', 'ctlRandomChance', 'ctlForEach', 'ctlLoop', 'ctlWait'].includes(sel.type))) {
+        if (sel && (PALETTE_MAP[sel.type]?.isHat || ['ctlIf', 'ctlIfElseChain', 'ctlIfRole', 'ctlIfFlag', 'ctlIfItemHeld', 'ctlIfEffectActive', 'ctlRandomChance', 'ctlRandomSplit', 'ctlForEach', 'ctlLoop', 'ctlWait'].includes(sel.type))) {
           return { ...prev, scripts: insertIntoSlotInTree(prev.scripts, sel.id, 'body', newNode) };
         }
         if (sel) return { ...prev, scripts: insertRelativeInTree(prev.scripts, sel.id, 'after', newNode) };
@@ -427,6 +429,11 @@ export default function App() {
         : { palette: 1, canvas: 2, inspector: 3 };
 
   const activeStudioNode = displayKitBlockId ? findNodeById(project.scripts, displayKitBlockId) : null;
+  const projectVars = useMemo(() => collectProjectVars(project.scripts), [project.scripts]);
+  const activeStudioLoopContext = useMemo(
+    () => (activeStudioNode ? findLoopContextForNode(project.scripts, activeStudioNode.id) : undefined),
+    [project.scripts, activeStudioNode],
+  );
 
   return (
     <div style={themeVars as React.CSSProperties} className="flex flex-col h-screen overflow-hidden">
@@ -601,6 +608,7 @@ export default function App() {
                       diagnosticsByBlock={diagnosticsByBlock}
                       dragPayload={dragPayload}
                       loadoutTemplates={settings.loadoutTemplates}
+                      projectVars={projectVars}
                       onSelect={setSelectedId}
                       onUpdateValues={(id, patch) => commitProject((prev) => ({ ...prev, scripts: updateValuesInTree(prev.scripts, id, patch) }))}
                       onUpdateSegments={(id, segments: StringSegment[]) => commitProject((prev) => ({ ...prev, scripts: updateSegmentsInTree(prev.scripts, id, segments) }))}
@@ -805,6 +813,8 @@ export default function App() {
           canvasName={String(activeStudioNode.values.canvasName || 'welcome_canvas')}
           canvas={activeStudioNode.displayCanvas || defaultDisplayKitCanvas()}
           elements={activeStudioNode.displayElements || []}
+          projectVars={projectVars}
+          loopContext={activeStudioLoopContext}
           onSave={(canvas: DisplayKitCanvasConfig, elements: DisplayKitElement[]) => {
             commitProject((prev) => ({
               ...prev,

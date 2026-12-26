@@ -68,6 +68,7 @@ export type BlockType =
   | 'ctlIfItemHeld'
   | 'ctlIfEffectActive'
   | 'ctlRandomChance'
+  | 'ctlRandomSplit'
   | 'ctlLoop'
   | 'ctlForEach'
   | 'ctlWait'
@@ -124,6 +125,7 @@ export type IfCondMode =
 
 export interface ConditionBranch {
   id: string;
+  label?: string;
   condMode?: IfCondMode;
   negate?: boolean;
   leftType: OperandSource;
@@ -236,6 +238,8 @@ export interface DisplayKitElement {
   padding?: number; // px
   rotation?: number; // degrees (-360..360)
   positionMode?: 'flow' | 'absolute';
+  posX?: 'auto' | 'left' | 'right';
+  posY?: 'auto' | 'top' | 'bottom';
   marginTop: number;
   marginBottom: number;
   marginLeft: number;

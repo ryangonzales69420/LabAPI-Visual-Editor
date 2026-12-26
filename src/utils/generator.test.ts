@@ -11,15 +11,24 @@ import {
   PALETTE_MAP,
   PROJECT_TEMPLATES,
   SCP_SL_HUD_ANCHORS,
+  STAT_OPS,
   STAT_TYPES,
   TELEPORT_DESTINATIONS,
 } from '../data/catalog';
 import { DEFAULT_MAPPINGS } from '../data/mappings';
 import type { BlockNode, ProjectState } from '../types/blocks';
+import { checkCassieMessage, replaceCassieToken, suggestCassieWords } from './cassieWords';
 import { buildKitFiles } from './exportKit';
 import { generatePluginCode, getEditorBrandName } from './generator';
 import { hasTmpOnlyTags, parseRichTextSegments, wrapSelectionWithTag } from './richText';
-import { DEFAULT_SETTINGS, mergeSettings, normalizeBlockTree } from './state';
+import {
+  collectProjectVars,
+  DEFAULT_SETTINGS,
+  findLoopContextForNode,
+  mergeSettings,
+  normalizeBlockTree,
+  resolveDisplayKitAbsEdges,
+} from './state';
 
 function makeProject(scripts: BlockNode[], name = 'TestPlugin'): ProjectState {
   return {
@@ -99,20 +108,35 @@ test('all project templates compile cleanly for LabAPI with balanced braces, zer
   }
 });
 
-test('GOC Faction Spawn template uses custom radio, Tutorial role, GateAElevator, FF dedupe, and glow refresh loop', () => {
-  const tpl = PROJECT_TEMPLATES.find((t) => t.id === 'goc-faction-spawn');
-  assert.ok(tpl, 'Missing goc-faction-spawn template');
-  const res = generatePluginCode(tpl.build('labapi'), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
-  assert.ok(res.code.includes('GateAElevator'));
-  assert.ok(res.code.includes('RoleTypeId.Tutorial'));
-  assert.ok(res.code.includes('actual.Contains("OtherAlive") || actual.Contains("Tutorial")'));
-  assert.ok(res.code.includes('_activeGlowPickups'));
-  assert.ok(res.code.includes('_glowLoopRunning'));
-  assert.ok(res.code.includes('StartGlowRefreshLoop('));
-  assert.ok(res.code.includes('RefreshTrackedGlowPickups('));
-  assert.ok(res.code.includes('_ffRules.RemoveAll('));
-  assert.ok(res.code.includes('No spectators available to deploy as GOC'));
-  assert.ok(!res.code.includes('_fill.Size.Width ='));
+test('GOC and Serpent\'s Hand templates auto-replace MTF/Chaos waves with bidirectional FF rules and clean HUDs', () => {
+  const gocTpl = PROJECT_TEMPLATES.find((t) => t.id === 'goc-faction-spawn');
+  assert.ok(gocTpl, 'Missing goc-faction-spawn template');
+  const gocRes = generatePluginCode(gocTpl.build('labapi'), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
+  assert.ok(gocRes.code.includes('WaveRespawning'));
+  assert.ok(gocRes.code.includes('WaveMatchesFilter(ev.Wave, "anyFoundation")'));
+  assert.ok(gocRes.code.includes('ev.IsAllowed = false;'));
+  assert.ok(gocRes.code.includes('GateAElevator'));
+  assert.ok(gocRes.code.includes('RoleTypeId.Tutorial'));
+  assert.ok(gocRes.code.includes('actual.Contains("OtherAlive") || actual.Contains("Tutorial")'));
+  assert.ok(gocRes.code.includes('"serpents_hand"'));
+  assert.ok(gocRes.code.includes('"goc_operative"'));
+  assert.ok(gocRes.code.includes('CustomInfo'));
+  assert.ok(gocRes.code.includes('_ffRules.RemoveAll('));
+  assert.ok(!gocRes.code.includes('_fill.Size.Width ='));
+  assert.ok(!gocRes.diagnostics.some((d) => d.message.includes('per-player placeholder')), 'GOC wholeServer HUD should not use per-player placeholders');
+
+  const shTpl = PROJECT_TEMPLATES.find((t) => t.id === 'serpents-hand-spawn');
+  assert.ok(shTpl, 'Missing serpents-hand-spawn template');
+  const shRes = generatePluginCode(shTpl.build('labapi'), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
+  assert.ok(shRes.code.includes('WaveRespawning'));
+  assert.ok(shRes.code.includes('WaveMatchesFilter(ev.Wave, "anyChaos")'));
+  assert.ok(shRes.code.includes('ev.IsAllowed = false;'));
+  assert.ok(shRes.code.includes('GateBElevator'));
+  assert.ok(shRes.code.includes('RoleTypeId.Tutorial'));
+  assert.ok(shRes.code.includes('"serpents_hand"'));
+  assert.ok(shRes.code.includes('"goc_operative"'));
+  assert.ok(shRes.code.includes('CustomInfo'));
+  assert.ok(!shRes.diagnostics.some((d) => d.message.includes('per-player placeholder')), 'SH wholeServer HUD should not use per-player placeholders');
 });
 
 test('Show Status Effects template emits Server-Specific keybinds, FormatEffectDuration, and append newline mode', () => {
@@ -285,12 +309,12 @@ test('actGiveCustomItem handles firearm, jailbird, charge, keycard, and glowInte
   spawn.body = [gun, jb, radio, kc];
 
   const labRes = generatePluginCode(makeProject([spawn]), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
-  assert.ok(labRes.code.includes('SetCustomItemGlowConfig("op_gun", true, "#38bdf8", 5.5f, 6f, "event", 3f);'));
+  assert.ok(labRes.code.includes('SetCustomItemGlowConfig("op_gun", true, "#38bdf8", 5.5f, "event", 3f);'));
   assert.ok(labRes.code.includes('ApplyFirearmSettings('));
   assert.ok(labRes.code.includes('ApplyJailbirdSettings(p, given, true, true, 0);'));
   assert.ok(labRes.code.includes('ApplyChargeSettings(given, 0.45f);'));
   assert.ok(labRes.code.includes('GiveCustomKeycardSafe('));
-  assert.ok(labRes.code.includes('SetCustomItemGlowConfig("op_card", true, "#38bdf8", 2.5f, 3f, "event", 3f);'));
+  assert.ok(labRes.code.includes('SetCustomItemGlowConfig("op_card", true, "#38bdf8", 2.5f, "event", 3f);'));
   assert.deepEqual(findStaticInstanceFieldLeaks(labRes.code), []);
 });
 
@@ -671,17 +695,10 @@ test('actCassie emits pitch_, yield_, custom subtitles, subtitle off, and strips
   assert.ok(res.code.includes('TrySendCassie("SILENT TEST", true, false, null);'));
 });
 
-test('actAssignCustomClass applies stats/effect, runs customRoleAssigned inside apply(), and registers auto-clear hooks', () => {
+test('actAssignCustomClass stays minimal, runs customRoleAssigned inside apply(), and registers auto-clear hooks', () => {
   const cmd = createBlock('evCommand');
   const assign = createBlock('actAssignCustomClass');
   assign.values.classId = 'juggernaut';
-  assign.values.maxHealth = 250;
-  assign.values.ahp = 50;
-  assign.values.hume = 30;
-  assign.values.scale = 1.15;
-  assign.values.effect = 'DamageReduction';
-  assign.values.effectIntensity = 40;
-  assign.values.effectDuration = 0;
   assign.values.clearOnDeath = true;
   assign.values.clearOnRoleChange = true;
   cmd.body = [assign];
@@ -698,15 +715,17 @@ test('actAssignCustomClass applies stats/effect, runs customRoleAssigned inside 
   const assignedIdx = res.code.indexOf('ASSIGNED_OK');
   const setRoleIdx = res.code.indexOf('player.SetRole(baseRole);');
   assert.ok(applyIdx > 0 && assignedIdx > applyIdx && setRoleIdx > assignedIdx, 'customRoleAssigned must run inside apply() before SetRole dispatch');
-  assert.ok(res.code.includes('player.MaxHealth = maxHealth;'));
-  assert.ok(res.code.includes('player.ArtificialHealth = ahp;'));
-  assert.ok(res.code.includes('player.HumeShield = hume;'));
+  assert.ok(!res.code.includes('_customClassResetScale'));
+  assert.ok(!res.code.includes('player.MaxHealth = maxHealth;'));
+  assert.ok(!res.code.includes('player.ArtificialHealth = ahp;'));
+  assert.ok(!res.code.includes('player.HumeShield = hume;'));
+  assert.ok(!res.code.includes('TrySetUserTag(player, "RankName"'));
   assert.ok(res.code.includes('_assigningCustomClass.Add(pid);'));
   assert.ok(res.code.includes('PlayerEvents.Death += OnAutoCustomRoleDeath;'));
   assert.ok(res.code.includes('PlayerEvents.ChangedRole += OnAutoCustomRoleChangedRole;'));
 });
 
-test('evKeybind emits a warning diagnostic (not error) for SCP:SL 15.0, and glow supports event vs interval mode', () => {
+test('evKeybind emits a warning diagnostic (not error) for SCP:SL 15.0, and glow applies only when needed with coalesced join sync', () => {
   const kb = createBlock('evKeybind');
   kb.values.settingId = 321;
   const gEvent = createBlock('actSetItemGlow');
@@ -722,9 +741,14 @@ test('evKeybind emits a warning diagnostic (not error) for SCP:SL 15.0, and glow
   assert.equal(res.diagnostics.filter((d) => d.severity === 'error').length, 0);
   assert.ok(res.diagnostics.some((d) => d.severity === 'warning' && d.message.includes('15.0')));
   assert.ok(res.code.includes('PlayerEvents.Joined += OnAutoItemGlowPlayerJoined;'));
-  assert.ok(res.code.includes('SetCustomItemGlowConfig("ev_item", true, "#38bdf8", 2.5f, 3.5f, "event", 3f);'));
-  assert.ok(res.code.includes('SetCustomItemGlowConfig("int_item", true, "#38bdf8", 2.5f, 3.5f, "interval", 5f);'));
+  assert.ok(res.code.includes('SetCustomItemGlowConfig("ev_item", true, "#38bdf8", 2.5f, "event", 3f);'));
+  assert.ok(res.code.includes('SetCustomItemGlowConfig("int_item", true, "#38bdf8", 2.5f, "interval", 5f);'));
   assert.ok(res.code.includes('_glowRefreshSeconds = 3f;') || res.code.includes('_glowRefreshSeconds = 5f;'));
+  assert.ok(res.code.includes('_appliedGlowState'));
+  assert.ok(res.code.includes('_glowNextRefresh'));
+  assert.ok(res.code.includes('_glowJoinSyncPending'));
+  assert.ok(res.code.includes('RemoveGlowTracking('));
+  assert.ok(!res.code.includes('Timing.CallDelayed(0.15f, () => { try { if (pickup != null'));
 });
 
 test('richText helper parses formatting tags safely and wraps selection cleanly', () => {
@@ -738,4 +762,357 @@ test('richText helper parses formatting tags safely and wraps selection cleanly'
   assert.equal(wrapped.value, 'Hello <b>world</b>');
   assert.equal(wrapped.selectionStart, 9);
   assert.equal(wrapped.selectionEnd, 14);
+});
+
+test('ctlRandomSplit emits uniform switch across evenly likely outcomes and scans nested branches', () => {
+  const ev = createBlock('evRoundLifecycle');
+  const split = createBlock('ctlRandomSplit');
+  assert.equal(split.elseIfs?.length, 1, 'ctlRandomSplit should start with 2 default outcomes (50/50)');
+
+  const log1 = createBlock('actDebugLog');
+  log1.values.message = 'OUTCOME_A';
+  split.body = [log1];
+
+  const hook = createBlock('actWebhook');
+  hook.values.url = 'https://example.com/hook';
+  split.elseIfs![0].label = 'Webhook Outcome';
+  split.elseIfs![0].body = [hook];
+
+  const br3 = createElseIfBranch();
+  br3.label = 'Cleanup Outcome';
+  const cln = createBlock('actCleanup');
+  br3.body = [cln];
+  split.elseIfs!.push(br3);
+
+  const br4 = createElseIfBranch();
+  br4.label = 'Log File Outcome';
+  const lf = createBlock('actWriteLogFile');
+  br4.body = [lf];
+  split.elseIfs!.push(br4);
+
+  ev.body = [split];
+  const res = generatePluginCode(makeProject([ev]), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
+  assert.ok(res.code.includes('switch (_rng.Next(0, 4)) // Equal odds: 1/4 (25.0% each)'));
+  assert.ok(res.code.includes('case 0: // Outcome 1'));
+  assert.ok(res.code.includes('case 1: // Webhook Outcome'));
+  assert.ok(res.code.includes('case 2: // Cleanup Outcome'));
+  assert.ok(res.code.includes('case 3: // Log File Outcome'));
+  // Nested branches must trigger feature flags and hardened helpers
+  assert.ok(res.code.includes('private static readonly HttpClient _webhookClient = new HttpClient();'));
+  assert.ok(res.code.includes('private static readonly object _logFileLock = new object();'));
+  assert.ok(res.code.includes('private static Type[] _cachedDecalTypes;'));
+  assert.ok(res.code.includes('Mirror.NetworkServer.active'));
+
+  // 1-outcome degenerate split emits body directly (100% chance)
+  const single = createBlock('ctlRandomSplit');
+  single.elseIfs = [];
+  single.body = [log1];
+  ev.body = [single];
+  const res1 = generatePluginCode(makeProject([ev]), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
+  assert.ok(!res1.code.includes('switch (_rng.Next('));
+  assert.ok(res1.code.includes('Random Choice (1/1 = 100%)'));
+});
+
+test('ctlRandomChance uses exact 1..100 roll, handles 0..0, and swaps min > max with warning', () => {
+  const ev = createBlock('evRoundLifecycle');
+  const zero = createBlock('ctlRandomChance');
+  zero.values.minPct = 0;
+  zero.values.maxPct = 0;
+  const swapped = createBlock('ctlRandomChance');
+  swapped.values.minPct = 60;
+  swapped.values.maxPct = 20;
+  ev.body = [zero, swapped];
+
+  const res = generatePluginCode(makeProject([ev]), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
+  assert.ok(res.code.includes('if (false) // 0% chance'));
+  assert.ok(res.code.includes('_rng.Next(1, 101);'));
+  assert.ok(res.code.includes('>= 20 && ') && res.code.includes('<= 60)'));
+  assert.ok(res.diagnostics.some((d) => d.severity === 'warning' && d.message.includes('greater than max%')));
+});
+
+test('CleanCassieSubtitle strips .gN tokens, AssignCustomClassSafe guards races, and FormatDynamicText caches lookups', () => {
+  const ev = createBlock('evPlayerLifecycle');
+  ev.values.event = 'hurt';
+
+  const assign = createBlock('actAssignCustomClass');
+  assign.values.classId = 'O5_Lead';
+  assign.values.spawnDest = 'Surface';
+
+  const dk = createBlock('actDisplayKit');
+  dk.values.target = 'attacker';
+  dk.values.message = 'Welcome [player], you are [customRole]!';
+  const mute = createBlock('actMute');
+  mute.values.target = 'attacker';
+  const kb = createBlock('actKickBan');
+  kb.values.target = 'attacker';
+  const grp = createBlock('varPlayerGroup');
+  grp.values.target = 'attacker';
+  grp.values.action = 'add';
+
+  const bc = createBlock('actBroadcast');
+  bc.values.message = 'Welcome [player], you are [customRole]!';
+
+  const cassie = createBlock('actCassie');
+  cassie.values.message = 'ALERT .g1 yield_1.5 pitch_0.8 jam_050_2';
+
+  const cond = createBlock('ctlIf');
+  cond.values.condMode = 'playerTeam';
+  cond.values.team = 'FoundationForces';
+  const flagCond = createBlock('ctlIf');
+  flagCond.values.condMode = 'playerFlag';
+  flagCond.values.flag = 'IsSpawnProtected';
+  const roleCond = createBlock('ctlIf');
+  roleCond.values.condMode = 'playerCustomRole';
+  roleCond.values.customClassId = 'o5_lead';
+
+  ev.body = [assign, dk, mute, kb, grp, bc, cassie, cond, flagCond, roleCond];
+  const res = generatePluginCode(makeProject([ev]), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
+
+  // CleanCassieSubtitle uses whitespace boundary lookaround so .g1 is stripped
+  assert.ok(res.code.includes('(?<!\\S)(yield_[\\d.]+|pitch_[\\d.]+|\\.g\\d+|jam_\\d+_\\d+)(?!\\S)'));
+  // Custom Class race sequence guard and case-insensitive compare (no redundant resetScale/rank/stats)
+  assert.ok(res.code.includes('_customClassAssignSeq[pid] = seq;'));
+  assert.ok(res.code.includes('if (!_customClassAssignSeq.TryGetValue(pid, out int activeSeq) || activeSeq != seq) return;'));
+  assert.ok(!res.code.includes('_customClassResetScale'));
+  assert.ok(res.code.includes('StringComparison.OrdinalIgnoreCase'));
+  assert.ok(res.code.includes('AssignCustomClassSafe(p, "O5_Lead"'));
+  // FormatDynamicText caches repeated lookups & replaces [customRole]
+  assert.ok(res.code.includes('string scpsStr = CountScps().ToString();'));
+  assert.ok(res.code.includes('.Replace("[customRole]", pCustom)'));
+  // hasAttacker forwarded in DisplayKit, Mute, KickBan, PlayerGroup
+  const attackerCalls = res.code.match(/GetTargets\("attacker", player, "", attacker\)/g) || [];
+  assert.equal(attackerCalls.length, 4, 'All 4 attacker-targeted blocks must forward hasAttacker');
+  // Shared TeamMatches emitted without FriendlyFire rules
+  assert.ok(res.code.includes('private static bool TeamMatches(string actual, string wanted)'));
+  assert.ok(res.code.includes('TeamMatches(player.Team.ToString(), "FoundationForces")'));
+  // CheckPlayerFlag null guard
+  assert.ok(res.code.includes('e != null && e.GetType().Name.Contains("SpawnProtected")'));
+  // No error diagnostics
+  assert.equal(res.diagnostics.filter((d) => d.severity === 'error').length, 0);
+});
+
+test('STAT_OPS removes redundant heal/hurt while Health add/remove route to TryHealOrDamage and legacy JSON stays compatible', () => {
+  assert.deepEqual(
+    STAT_OPS.map((o) => o.id),
+    ['set', 'add', 'remove'],
+  );
+
+  const ev = createBlock('evRoundLifecycle');
+  const hpSet = createBlock('actModifyStat');
+  hpSet.values = { op: 'set', stat: 'health', amount: 120, reason: '', target: 'all' };
+  const hpAdd = createBlock('actModifyStat');
+  hpAdd.values = { op: 'add', stat: 'health', amount: 25, reason: '', target: 'all' };
+  const hpSub = createBlock('actModifyStat');
+  hpSub.values = { op: 'remove', stat: 'health', amount: 30, reason: 'Acid burn', target: 'all' };
+  const legacyHeal = createBlock('actModifyStat');
+  legacyHeal.values = { op: 'heal', stat: 'health', amount: 15, reason: '', target: 'all' };
+  const legacyHurt = createBlock('actModifyStat');
+  legacyHurt.values = { op: 'hurt', stat: 'ahp', amount: 10, reason: 'Old hurt', target: 'all' };
+  ev.body = [hpSet, hpAdd, hpSub, legacyHeal, legacyHurt];
+
+  const res = generatePluginCode(makeProject([ev]), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
+  assert.ok(res.code.includes('p.Health = 120f;'));
+  assert.ok(res.code.includes('TryHealOrDamage(p, "heal", 25f, "");'));
+  assert.ok(res.code.includes('TryHealOrDamage(p, "hurt", 30f, "Acid burn");'));
+  assert.ok(res.code.includes('TryHealOrDamage(p, "heal", 15f, "");'));
+  assert.ok(res.code.includes('TryHealOrDamage(p, "hurt", 10f, "Old hurt");'));
+  assert.equal(res.diagnostics.filter((d) => d.severity === 'error').length, 0);
+});
+
+test('PlayerEvents.Spawned delays give item & custom item actions by 0.2f with role guard, without delaying non-inventory events', () => {
+  const spawnWithItem = createBlock('evPlayerLifecycle');
+  spawnWithItem.values.event = 'spawn';
+  const give = createBlock('actGiveItem');
+  give.values.item = 'KeycardScientist';
+  const giveCustom = createBlock('actGiveCustomItem');
+  giveCustom.values.customId = 'tactical_med';
+  spawnWithItem.body = [give, giveCustom];
+
+  const spawnLogOnly = createBlock('evPlayerLifecycle');
+  spawnLogOnly.values.event = 'spawn';
+  const log = createBlock('actDebugLog');
+  log.values.message = 'SPAWN_NO_DELAY';
+  spawnLogOnly.body = [log];
+
+  const res = generatePluginCode(makeProject([spawnWithItem, spawnLogOnly]), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
+  assert.ok(res.code.includes('var _spawnRole = player.Role;'));
+  assert.ok(res.code.includes('SafeCallDelayed(0.2f, () =>'));
+  assert.ok(res.code.includes('if (player == null || player.Role != _spawnRole) return;'));
+  assert.ok(res.code.includes('private static void SafeCallDelayed(float seconds, Action action)'));
+  assert.equal(res.diagnostics.filter((d) => d.severity === 'error').length, 0);
+  // Non-inventory handler should still emit synchronously without its own delay wrapper
+  const matches = res.code.match(/var _spawnRole = player\.Role;/g) || [];
+  assert.equal(matches.length, 1);
+});
+
+test('Broadcasts format numeric [var:name], bare [name], text [str:name], and per-player [hp] for wholeServer', () => {
+  const ev = createBlock('evRoundLifecycle');
+  const setNum = createBlock('varSet');
+  setNum.values = { name: 'score', value: 7 };
+  const setStr = createBlock('varSetString');
+  setStr.values = { mode: 'set', name: 'banner', separator: '\\n', value: 'READY' };
+  const bc = createBlock('actBroadcast');
+  bc.values = {
+    style: 'big',
+    duration: 5,
+    target: 'wholeServer',
+    message: '[banner] Score=[var:score] ([score]) HP=[hp]',
+  };
+  ev.body = [setNum, setStr, bc];
+
+  const res = generatePluginCode(makeProject([ev]), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
+  assert.ok(res.code.includes('string _nv_score ='));
+  assert.ok(res.code.includes('.Replace("[var:score]", _nv_score)'));
+  assert.ok(res.code.includes('.Replace("[score]", _nv_score)'));
+  assert.ok(res.code.includes('.Replace("[str:banner]", s_banner ?? "")'));
+  assert.ok(res.code.includes('.Replace("[banner]", s_banner ?? "")'));
+  // Per-player [hp] with wholeServer must format using recipient `p` inside foreach
+  assert.ok(res.code.includes('FormatDynamicText("[banner] Score=[var:score] ([score]) HP=[hp]", p, p)') || res.code.includes('FormatDynamicText("[banner] Score=[var:score] ([score]) HP=[hp]", p)'));
+  assert.equal(res.diagnostics.filter((d) => d.severity === 'error').length, 0);
+});
+
+test('resolveDisplayKitAbsEdges keeps explicit 0px edges and HP bar anchor matches bottom-left 1080p slot', () => {
+  const el = createDisplayKitFrame('PinnedCorner');
+  el.positionMode = 'absolute';
+  el.posX = 'left';
+  el.posY = 'top';
+  el.marginLeft = 0;
+  el.marginTop = 0;
+  el.marginRight = 99;
+  el.marginBottom = 88;
+  const edges = resolveDisplayKitAbsEdges(el);
+  assert.equal(edges.left, 0);
+  assert.equal(edges.top, 0);
+  assert.equal(edges.right, undefined);
+  assert.equal(edges.bottom, undefined);
+
+  const el2 = createDisplayKitFrame('BottomRightEdge');
+  el2.positionMode = 'absolute';
+  el2.posX = 'right';
+  el2.posY = 'bottom';
+  el2.marginRight = 0;
+  el2.marginBottom = 0;
+  const dk = createBlock('actDisplayKit');
+  dk.displayElements = [el, el2];
+  const ev = createBlock('evRoundLifecycle');
+  ev.body = [dk];
+  const res = generatePluginCode(makeProject([ev]), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
+  assert.ok(res.code.includes('.Position.Left = 0f;'));
+  assert.ok(res.code.includes('.Position.Top = 0f;'));
+  assert.ok(res.code.includes('.Position.Right = 0f;'));
+  assert.ok(res.code.includes('.Position.Bottom = 0f;'));
+
+  const hpAnchor = SCP_SL_HUD_ANCHORS.find((a) => a.id === 'hpBar');
+  assert.ok(hpAnchor);
+  assert.equal(hpAnchor.left, 72);
+  assert.equal(hpAnchor.bottom, 52);
+  assert.equal(hpAnchor.width, 296);
+  assert.equal(hpAnchor.height, 24);
+});
+
+test('checkCassieMessage classifies valid, control, placeholder, and unknown words with clickable replacement and warning diagnostic', () => {
+  const res = checkCassieMessage('attention .g1 yield_1.5 pitch_0.8 scp 049 scps zzzfoobar [player]');
+  assert.equal(res.validCount, 3); // attention, scp, 049
+  assert.equal(res.unknownTokens.length, 2); // scps, zzzfoobar
+  assert.equal(res.placeholderTokens.length, 1); // [player]
+  assert.ok(suggestCassieWords('scps').includes('scp'));
+  assert.equal(
+    replaceCassieToken('attention scps detected', 'scps', 'scp'),
+    'attention scp detected',
+  );
+
+  const ev = createBlock('evRoundLifecycle');
+  const cassie = createBlock('actCassie');
+  cassie.values.message = 'attention scps detected';
+  ev.body = [cassie];
+  const gen = generatePluginCode(makeProject([ev]), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
+  assert.equal(gen.diagnostics.filter((d) => d.severity === 'error').length, 0);
+  assert.ok(gen.diagnostics.some((d) => d.severity === 'warning' && d.message.includes('scps')));
+});
+
+test('collectProjectVars, findLoopContextForNode, and varSetString defaults work without cassieClean', () => {
+  const setStr = createBlock('varSetString');
+  assert.equal('cassieClean' in setStr.values, false);
+
+  const ev = createBlock('evPlayerLifecycle');
+  const num = createBlock('varSet');
+  num.values.name = 'points';
+  const loop = createBlock('ctlLoop');
+  loop.values = { countSource: 'literal', count: 4, start: 10, step: 5, varName: 'k' };
+  const inner = createBlock('actBroadcast');
+  loop.body = [inner];
+  ev.body = [num, setStr, loop];
+
+  const vars = collectProjectVars([ev]);
+  assert.ok(vars.numVars.includes('points'));
+  assert.ok(vars.strVars.includes('announcement'));
+
+  const ctx = findLoopContextForNode([ev], inner.id);
+  assert.deepEqual(ctx, { kind: 'loop', varName: 'k', start: 10, step: 5, count: 4 });
+  assert.equal(findLoopContextForNode([ev], num.id), undefined);
+});
+
+test('Friendly fire rule fixes PID scoping, playerless warning, and round reset cleanup', () => {
+  const cmd = createBlock('evCommand');
+  const ffTeamToPlayer = createBlock('actFriendlyFireRule');
+  ffTeamToPlayer.values = {
+    attackerScope: 'team',
+    attackerValue: 'FoundationForces',
+    mode: 'allow',
+    damageMult: 1,
+    victimScope: 'player',
+    victimValue: '',
+  };
+  cmd.body = [ffTeamToPlayer];
+
+  const roundEv = createBlock('evRoundLifecycle');
+  const ffPlayerNoEvt = createBlock('actFriendlyFireRule');
+  ffPlayerNoEvt.values = {
+    attackerScope: 'player',
+    attackerValue: '',
+    mode: 'deny',
+    damageMult: 0,
+    victimScope: 'team',
+    victimValue: 'ClassD',
+  };
+  roundEv.body = [ffPlayerNoEvt];
+
+  const res = generatePluginCode(makeProject([cmd, roundEv]), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
+  assert.ok(res.code.includes('AttackerPid = 0'), 'Team-scoped attacker must bind AttackerPid = 0');
+  assert.ok(res.code.includes('r.AttackerScope == "player" || r.VictimScope == "player"'), 'Round reset must clear player-scoped FF rules');
+  assert.ok(res.diagnostics.some((d) => d.severity === 'warning' && d.blockId === ffPlayerNoEvt.id));
+});
+
+test('Redundant defaults removed from SpawnDummy, AssignCustomClass, GiveCustomItem, and SetItemGlow', () => {
+  const dummy = createBlock('actSpawnDummy');
+  assert.equal('scale' in dummy.values, false);
+  assert.equal('customInfo' in dummy.values, false);
+
+  const cc = createBlock('actAssignCustomClass');
+  assert.equal('customInfo' in cc.values, false);
+
+  const ci = createBlock('actGiveCustomItem');
+  assert.equal('glowRange' in ci.values, false);
+
+  const sg = createBlock('actSetItemGlow');
+  assert.equal('glowRange' in sg.values, false);
+
+  const ev = createBlock('evRoundLifecycle');
+  ev.body = [dummy];
+  const res = generatePluginCode(makeProject([ev]), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
+  assert.ok(res.code.includes('SpawnDummySafe('));
+  assert.ok(!res.code.includes('ApplyScale('));
+  assert.ok(!res.code.includes('SetPlayerTag('));
+});
+
+test('DisplayKit edit action warns on per-player placeholders inside wholeServer canvas', () => {
+  const ev = createBlock('evRoundLifecycle');
+  const edit = createBlock('actDisplayKit');
+  edit.values.action = 'edit';
+  edit.values.target = 'wholeServer';
+  edit.displayElements = [createDisplayKitElement('HP: [hp]')];
+  ev.body = [edit];
+
+  const res = generatePluginCode(makeProject([ev]), DEFAULT_MAPPINGS, DEFAULT_SETTINGS);
+  assert.ok(res.diagnostics.some((d) => d.severity === 'warning' && d.blockId === edit.id && d.message.includes('per-player')));
 });

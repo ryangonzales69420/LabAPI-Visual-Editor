@@ -14,7 +14,8 @@ import type {
   ProjectState,
   StringSegment,
 } from '../types/blocks';
-import { DEFAULT_SETTINGS } from './state';
+import { checkCassieMessage } from './cassieWords';
+import { DEFAULT_SETTINGS, resolveDisplayKitAbsEdges } from './state';
 
 export interface GenerationResult {
   code: string;
@@ -180,6 +181,7 @@ export function generatePluginCode(
   let usesKickBan = false;
   let usesWave = false;
   let usesWaveInfo = false;
+  let usesWaveFilter = false;
   let usesWarhead = false;
   let usesDecon = false;
   let usesCleanup = false;
@@ -203,19 +205,37 @@ export function generatePluginCode(
   let usesHitGuard = false;
   let usesCustomRoleClearOnDeath = false;
   let usesCustomRoleClearOnRoleChange = false;
-  let usesGlowInterval = false;
   let glowIntervalSeconds = 3;
   let usesForEachRooms = false;
   let usesForEachDoors = false;
   let usesForEachPickups = false;
+  let usesTeamHelper = false;
   const seenKeybindIds = new Set<number>();
 
   const numVars = new Set<string>();
   const strVars = new Set<string>();
+  const scannedTexts: string[] = [];
+  const INVENTORY_ACTION_TYPES = new Set([
+    'actGiveItem',
+    'actGiveCustomItem',
+    'actClearInventory',
+    'actRemoveItem',
+    'actAmmo',
+  ]);
+  const containsInventoryAction = (nodes: BlockNode[]): boolean => {
+    for (const n of nodes) {
+      if (INVENTORY_ACTION_TYPES.has(n.type)) return true;
+      if (n.body?.length && containsInventoryAction(n.body)) return true;
+      if (n.elseIfs?.some((br) => br.body?.length && containsInventoryAction(br.body))) return true;
+      if (n.elseBody?.length && containsInventoryAction(n.elseBody)) return true;
+    }
+    return false;
+  };
 
   const markText = (txt: string) => {
     if (!txt) return;
-    if (/[\[{](player|targetPlayer|role|targetRole|customClass|customRole|targetCustomRole|hp|maxHp|ahp|time|roundTime|online|playersOnline|SCPsLeft|humansLeft|specCount|loopItem|loopIndex|loopValue|loopDuration|str:)[\]}]?/i.test(txt)) {
+    scannedTexts.push(txt);
+    if (/[\[{](player|targetPlayer|role|targetRole|customClass|customRole|targetCustomRole|hp|maxHp|ahp|time|roundTime|online|playersOnline|SCPsLeft|humansLeft|specCount|loopItem|loopIndex|loopValue|loopDuration|str:|var:)[\]}]?/i.test(txt)) {
       usesFormatText = true;
       usesRoleCounts = true;
     }
@@ -273,17 +293,28 @@ export function generatePluginCode(
       switch (node.type) {
         case 'evPlayerLifecycle': {
           const ev = String(v.event || 'join');
+          if (ev === 'spawn' && containsInventoryAction(node.body)) {
+            usesCoroutines = true;
+          }
           if (ev.startsWith('customRole')) {
             usesCustomClasses = true;
             usesCustomRoleEvents = true;
           }
-          scan(node.body, true, ev === 'hurt' || ev === 'death');
+          scan(node.body, true, ev === 'hurt' || ev === 'death' || ev === 'customRoleDeath');
           break;
         }
         case 'evRoundLifecycle':
-        case 'evFacilityEvent':
           scan(node.body, false, false);
           break;
+        case 'evFacilityEvent': {
+          const fev = String(v.event || 'warheadStarted');
+          const wf = String(v.waveFilter || 'any');
+          if ((fev === 'waveRespawning' || fev === 'waveRespawned') && wf !== 'any') {
+            usesWaveFilter = true;
+          }
+          scan(node.body, false, false);
+          break;
+        }
         case 'evItemClass': {
           const isCustomMode = v.matchMode === 'custom';
           if (isCustomMode || String(v.customId || '').trim()) {
@@ -372,7 +403,7 @@ export function generatePluginCode(
           }
           if (Number(v.duration ?? 0) > 0 && (dkAction === 'show' || dkAction === 'edit')) usesCoroutines = true;
           const isGlobalCanvas = String(v.target || 'wholeServer') === 'wholeServer';
-          if (isGlobalCanvas && dkAction === 'show') {
+          if (isGlobalCanvas && (dkAction === 'show' || dkAction === 'edit')) {
             const hasPerPlayerTok = (node.displayElements || []).some((el) => el.enabled && PER_PLAYER_PLACEHOLDER_RE.test(el.text || ''));
             if (hasPerPlayerTok) {
               diag('warning', 'Global DisplayKit canvas uses per-player placeholders ([player], [hp], [role], etc.). Rendering per-player instead so every viewer sees their own data.', node.id);
@@ -474,7 +505,6 @@ export function generatePluginCode(
             usesItemGlow = true;
             usesCoroutines = true;
             if (String(v.glowMode || 'event') === 'interval') {
-              usesGlowInterval = true;
               const rate = Math.max(0.5, Math.min(30, Number(v.glowRefreshRate ?? 3) || 3));
               glowIntervalSeconds = Math.min(glowIntervalSeconds, rate);
             }
@@ -490,7 +520,6 @@ export function generatePluginCode(
           usesCoroutines = true;
           usesLog = true;
           if (String(v.glowMode || 'event') === 'interval') {
-            usesGlowInterval = true;
             const rate = Math.max(0.5, Math.min(30, Number(v.glowRefreshRate ?? 3) || 3));
             glowIntervalSeconds = Math.min(glowIntervalSeconds, rate);
           }
@@ -504,13 +533,10 @@ export function generatePluginCode(
           usesCustomRoleEvents = true;
           usesClearInv = true;
           usesAmmo = true;
-          usesStatHelper = true;
           usesTag = true;
           usesTeleport = true;
           usesCoroutines = true;
           usesLog = true;
-          if (Math.abs((Number(v.scale ?? 1) || 1) - 1) > 0.001) usesScale = true;
-          if (String(v.effect || '').trim()) usesEffects = true;
           if (v.clearOnDeath !== false) usesCustomRoleClearOnDeath = true;
           if (v.clearOnRoleChange !== false) usesCustomRoleClearOnRoleChange = true;
           break;
@@ -524,9 +550,11 @@ export function generatePluginCode(
           break;
         case 'actModifyStat': {
           usesTargets = true;
+          const op = String(v.op || 'set');
           const st = String(v.stat || 'health');
-          if (['heal', 'hurt'].includes(String(v.op))) usesHealKill = true;
-          else if (st === 'staminaUsage' || st === 'staminaRegen') {
+          if (op === 'heal' || op === 'hurt' || (st === 'health' && (op === 'add' || op === 'remove'))) {
+            usesHealKill = true;
+          } else if (st === 'staminaUsage' || st === 'staminaRegen') {
             usesStatHelper = true;
             diag(
               'error',
@@ -566,6 +594,9 @@ export function generatePluginCode(
           usesLog = true;
           if (String(v.mode || 'deny') !== 'deny') usesFfAllowOrMult = true;
           if (v.attackerScope === 'customClass' || v.victimScope === 'customClass') usesCustomClasses = true;
+          if ((v.attackerScope === 'player' || v.victimScope === 'player') && !hasPlayer) {
+            diag('warning', 'Friendly Fire Rule uses "Event Player" inside a playerless event; it will not match any player.', node.id);
+          }
           break;
         case 'actMute':
           usesTargets = true;
@@ -578,8 +609,6 @@ export function generatePluginCode(
         case 'actSpawnDummy':
           usesDummy = true;
           usesTeleport = true;
-          usesScale = true;
-          usesTag = true;
           usesCoroutines = true;
           usesLog = true;
           break;
@@ -604,11 +633,25 @@ export function generatePluginCode(
           usesCleanup = true;
           usesLog = true;
           break;
-        case 'actCassie':
+        case 'actCassie': {
           usesCassie = true;
-          markSmartText(node, String(v.message || ''));
+          const rawCassie = String(v.message || '');
+          markSmartText(node, rawCassie);
           markText(String(v.customSubtitle || ''));
+          if (!node.advancedText && rawCassie.trim()) {
+            const check = checkCassieMessage(rawCassie);
+            if (check.unknownTokens.length > 0) {
+              const preview = check.unknownTokens.slice(0, 5).map((t) => `"${t.raw}"`).join(', ');
+              const extra = check.unknownTokens.length > 5 ? ` (+${check.unknownTokens.length - 5} more)` : '';
+              diag(
+                'warning',
+                `CASSIE may skip unrecognized word(s): ${preview}${extra}. Verify in-game with the "cassiewords" Remote Admin command.`,
+                node.id,
+              );
+            }
+          }
           break;
+        }
         case 'actClearCassie':
           usesCassie = true;
           break;
@@ -627,6 +670,8 @@ export function generatePluginCode(
               checkOperand(rt, rv);
             } else if (mode === 'playerCustomRole') {
               usesCustomClasses = true;
+            } else if (mode === 'playerTeam') {
+              usesTeamHelper = true;
             } else if (mode === 'customItemHeld') {
               usesCustomItems = true;
             } else if (mode === 'effectActive') {
@@ -701,8 +746,17 @@ export function generatePluginCode(
           if (node.elseBody) scan(node.elseBody, hasPlayer, hasAttacker);
           break;
         case 'ctlRandomChance':
+          if (toInt(v.minPct, 0, 0, 100) > toInt(v.maxPct, 25, 0, 100)) {
+            diag('warning', 'Random Chance min% is greater than max%; values will be swapped automatically in generated C#.', node.id);
+          }
           scan(node.body, hasPlayer, hasAttacker);
           if (node.elseBody) scan(node.elseBody, hasPlayer, hasAttacker);
+          break;
+        case 'ctlRandomSplit':
+          scan(node.body, hasPlayer, hasAttacker);
+          (node.elseIfs || []).forEach((br) => {
+            scan(br.body, hasPlayer, hasAttacker);
+          });
           break;
         case 'ctlForEach': {
           const feSrc = String(v.source || 'playerEffects');
@@ -793,6 +847,28 @@ export function generatePluginCode(
   };
 
   scan(project.scripts, false);
+
+  if (!usesFormatText && (numVars.size > 0 || strVars.size > 0)) {
+    const varNames: string[] = [];
+    numVars.forEach((nv) => varNames.push(nv.slice(2)));
+    strVars.forEach((sv) => varNames.push(sv.slice(2)));
+    const hasVarToken = scannedTexts.some((txt) => {
+      if (!txt.includes('[') && !txt.includes('{')) return false;
+      return varNames.some(
+        (n) =>
+          txt.includes(`[${n}]`) ||
+          txt.includes(`{${n}}`) ||
+          txt.includes(`[var:${n}]`) ||
+          txt.includes(`{var:${n}}`) ||
+          txt.includes(`[str:${n}]`) ||
+          txt.includes(`{str:${n}}`),
+      );
+    });
+    if (hasVarToken) {
+      usesFormatText = true;
+      usesRoleCounts = true;
+    }
+  }
 
   const renderText = (raw: string, pExpr: string, targetExpr?: string) =>
     usesFormatText
@@ -984,15 +1060,11 @@ export function generatePluginCode(
       }
       if (posMode === 'absolute') {
         out.push(`${pad}${eVar}.Position.Position = Position.Absolute;`);
-        if (mt === 0 && mr === 0 && mb === 0 && ml === 0) {
-          out.push(`${pad}${eVar}.Position.Top = 0f;`);
-          out.push(`${pad}${eVar}.Position.Left = 0f;`);
-        } else {
-          if (mt !== 0) out.push(`${pad}${eVar}.Position.Top = ${mt}f;`);
-          if (mr !== 0) out.push(`${pad}${eVar}.Position.Right = ${mr}f;`);
-          if (mb !== 0) out.push(`${pad}${eVar}.Position.Bottom = ${mb}f;`);
-          if (ml !== 0) out.push(`${pad}${eVar}.Position.Left = ${ml}f;`);
-        }
+        const edges = resolveDisplayKitAbsEdges(el);
+        if (edges.top !== undefined) out.push(`${pad}${eVar}.Position.Top = ${edges.top}f;`);
+        if (edges.right !== undefined) out.push(`${pad}${eVar}.Position.Right = ${edges.right}f;`);
+        if (edges.bottom !== undefined) out.push(`${pad}${eVar}.Position.Bottom = ${edges.bottom}f;`);
+        if (edges.left !== undefined) out.push(`${pad}${eVar}.Position.Left = ${edges.left}f;`);
       } else {
         if (mt !== 0) out.push(`${pad}${eVar}.Spacing.MarginTop = ${mt}f;`);
         if (mr !== 0) out.push(`${pad}${eVar}.Spacing.MarginRight = ${mr}f;`);
@@ -1041,16 +1113,25 @@ export function generatePluginCode(
           const secs = toInt(v.duration, 5, 1, 60);
           const tpl = style === 'console' ? profile.snippets.broadcastConsole : style === 'small' ? profile.snippets.broadcastSmall : profile.snippets.broadcastBig;
           const rawMsg = String(v.message || '');
+          const rawTarget = String(v.target || 'eventPlayer');
           const usesTargetTokens =
             TARGET_PLACEHOLDER_RE.test(rawMsg) ||
             (node.advancedText && (node.segments || []).some((s) =>
               TARGET_PLACEHOLDER_RE.test(s.text || '') || TARGET_PLACEHOLDER_RE.test(s.thenText || '') || TARGET_PLACEHOLDER_RE.test(s.elseText || ''),
             ));
-          if (usesTargetTokens) {
+          const usesPerPlayerTokens =
+            rawTarget !== 'eventPlayer' && (
+              PER_PLAYER_PLACEHOLDER_RE.test(rawMsg) ||
+              (node.advancedText && (node.segments || []).some((s) =>
+                PER_PLAYER_PLACEHOLDER_RE.test(s.text || '') || PER_PLAYER_PLACEHOLDER_RE.test(s.thenText || '') || PER_PLAYER_PLACEHOLDER_RE.test(s.elseText || ''),
+              ))
+            );
+          if (usesTargetTokens || usesPerPlayerTokens) {
             out.push(`${pad}foreach (${profile.playerType} p in ${tgt()})`);
             out.push(`${pad}{`);
             out.push(`${pad}    if (p == null) continue;`);
-            const msgExpr = emitSmartText(node, rawMsg, pRef, hasPlayer, pVar, `${pad}    `, `bc_${key}_${idx}`, out, 'p');
+            const msgOwner = usesPerPlayerTokens && !usesTargetTokens ? 'p' : pRef;
+            const msgExpr = emitSmartText(node, rawMsg, msgOwner, hasPlayer, pVar, `${pad}    `, `bc_${key}_${idx}`, out, 'p');
             out.push(`${pad}    ${renderSnippet(tpl, { p: 'p', msg: msgExpr, secs: String(secs) })}`);
             out.push(`${pad}}`);
           } else {
@@ -1063,7 +1144,7 @@ export function generatePluginCode(
           const action = String(v.action || 'show');
           const name = esc(String(v.canvasName || 'welcome_canvas'));
           const rawTarget = String(v.target || 'wholeServer');
-          const targetExpr = renderTargetFor(v, hasPlayer, pVar, 'wholeServer');
+          const targetExpr = renderTargetFor(v, hasPlayer, pVar, 'wholeServer', hasAttacker);
           const canvasCfg = node.displayCanvas || defaultDisplayKitCanvas();
           const elements = (node.displayElements || []).filter((el) => el.enabled);
           const hasPerPlayerTok = elements.some((el) => PER_PLAYER_PLACEHOLDER_RE.test(el.text || ''));
@@ -1191,7 +1272,7 @@ export function generatePluginCode(
           if (v.glowEnabled) {
             const gMode = String(v.glowMode || 'event');
             const gRate = Math.max(0.5, Math.min(30, Number(v.glowRefreshRate ?? 3) || 3));
-            out.push(`${pad}SetCustomItemGlowConfig(${cid}, true, ${esc(String(v.glowColor || '#38bdf8'))}, ${toFloatStr(v.glowIntensity, 3)}, ${toFloatStr(v.glowRange, 3)}, ${esc(gMode)}, ${toFloatStr(gRate, 3)});`);
+            out.push(`${pad}SetCustomItemGlowConfig(${cid}, true, ${esc(String(v.glowColor || '#38bdf8'))}, ${toFloatStr(v.glowIntensity, 3)}, ${esc(gMode)}, ${toFloatStr(gRate, 3)});`);
           }
           out.push(`${pad}foreach (${profile.playerType} p in ${targetExpr})`);
           out.push(`${pad}{`);
@@ -1222,11 +1303,11 @@ export function generatePluginCode(
         case 'actSetItemGlow': {
           const gMode = String(v.glowMode || 'event');
           const gRate = Math.max(0.5, Math.min(30, Number(v.glowRefreshRate ?? 3) || 3));
-          out.push(`${pad}SetCustomItemGlowConfig(${esc(String(v.customId || 'custom_item'))}, ${v.enabled ? 'true' : 'false'}, ${esc(String(v.glowColor || '#38bdf8'))}, ${toFloatStr(v.glowIntensity, 3)}, ${toFloatStr(v.glowRange, 3.5)}, ${esc(gMode)}, ${toFloatStr(gRate, 3)});`);
+          out.push(`${pad}SetCustomItemGlowConfig(${esc(String(v.customId || 'custom_item'))}, ${v.enabled ? 'true' : 'false'}, ${esc(String(v.glowColor || '#38bdf8'))}, ${toFloatStr(v.glowIntensity, 3)}, ${esc(gMode)}, ${toFloatStr(gRate, 3)});`);
           break;
         }
         case 'actAssignCustomClass':
-          out.push(`${pad}foreach (${profile.playerType} p in ${tgt()}) if (p != null) AssignCustomClassSafe(p, ${esc(String(v.classId || 'o5_agent'))}, ${esc(String(v.displayName || 'O5 Agent'))}, ${profile.roleEnum}.${String(v.role || 'FacilityGuard')}, ${v.dontRespawn ? 'true' : 'false'}, ${esc(String(v.customInfo || ''))}, ${esc(String(v.spawnDest || 'keep'))}, ${v.clearInventory ? 'true' : 'false'}, ${v.clearAmmo ? 'true' : 'false'}, ${esc(String(v.invTemplate || 'o5Agent'))}, ${Math.max(0, Math.min(1, Number(v.stamina ?? 100) / 100))}f, ${toFloatStr(v.maxHealth, 0)}, ${toFloatStr(v.ahp, 0)}, ${toFloatStr(v.hume, 0)}, ${toFloatStr(v.scale, 1)}, ${esc(String(v.effect || ''))}, (byte)${toInt(v.effectIntensity, 10, 0, 255)}, ${toFloatStr(v.effectDuration, 0)}, ${v.clearOnDeath !== false ? 'true' : 'false'}, ${v.clearOnRoleChange !== false ? 'true' : 'false'});`);
+          out.push(`${pad}foreach (${profile.playerType} p in ${tgt()}) if (p != null) AssignCustomClassSafe(p, ${esc(String(v.classId || 'o5_agent'))}, ${esc(String(v.displayName || 'O5 Agent'))}, ${profile.roleEnum}.${String(v.role || 'FacilityGuard')}, ${v.dontRespawn ? 'true' : 'false'}, ${esc(String(v.customInfo || ''))}, ${esc(String(v.spawnDest || 'keep'))}, ${v.clearInventory ? 'true' : 'false'}, ${v.clearAmmo ? 'true' : 'false'}, ${esc(String(v.invTemplate || 'o5Agent'))}, ${v.clearOnDeath !== false ? 'true' : 'false'}, ${v.clearOnRoleChange !== false ? 'true' : 'false'});`);
           break;
         case 'actClearCustomClass':
           out.push(`${pad}foreach (${profile.playerType} p in ${tgt()}) if (p != null) ClearCustomClass(p, ${v.clearInfo ? 'true' : 'false'});`);
@@ -1239,8 +1320,10 @@ export function generatePluginCode(
           const stat = String(v.stat || 'health');
           const amt = toFloatStr(v.amount, 100);
           const targetExpr = tgt();
-          if (op === 'heal' || op === 'hurt') {
-            out.push(`${pad}foreach (${profile.playerType} p in ${targetExpr}) if (p != null) TryHealOrDamage(p, ${esc(op)}, ${amt}, ${esc(String(v.reason || 'Damaged by plugin'))});`);
+          if (op === 'heal' || (stat === 'health' && op === 'add')) {
+            out.push(`${pad}foreach (${profile.playerType} p in ${targetExpr}) if (p != null) TryHealOrDamage(p, "heal", ${amt}, "");`);
+          } else if (op === 'hurt' || (stat === 'health' && op === 'remove')) {
+            out.push(`${pad}foreach (${profile.playerType} p in ${targetExpr}) if (p != null) TryHealOrDamage(p, "hurt", ${amt}, ${esc(String(v.reason || 'Damaged by plugin'))});`);
           } else if (stat.startsWith('stamina')) {
             const prop = stat === 'staminaUsage' ? 'StaminaUsageMultiplier' : stat === 'staminaRegen' ? 'StaminaRegenMultiplier' : 'Stamina';
             out.push(`${pad}foreach (${profile.playerType} p in ${targetExpr}) if (p != null) TryModifyStat(p, ${esc(prop)}, ${esc(op)}, ${amt});`);
@@ -1280,25 +1363,29 @@ export function generatePluginCode(
         case 'actFriendlyFireRule': {
           const pid = hasPlayer ? `GetPid(${pVar})` : '0';
           const ruleMode = String(v.mode || 'deny');
-          const atkScope = esc(String(v.attackerScope || 'team'));
+          const atkScopeRaw = String(v.attackerScope || 'team');
+          const vicScopeRaw = String(v.victimScope || 'team');
+          const atkScope = esc(atkScopeRaw);
           const atkVal = esc(String(v.attackerValue || 'FoundationForces'));
-          const vicScope = esc(String(v.victimScope || 'team'));
+          const vicScope = esc(vicScopeRaw);
           const vicVal = esc(String(v.victimValue || 'FoundationForces'));
-          out.push(`${pad}_ffRules.RemoveAll(r => r.AttackerScope == ${atkScope} && r.AttackerValue == ${atkVal} && r.AttackerPid == ${pid} && r.VictimScope == ${vicScope} && r.VictimValue == ${vicVal} && r.VictimPid == ${pid});`);
-          out.push(`${pad}_ffRules.Add(new FriendlyFireRule { AttackerScope = ${atkScope}, AttackerValue = ${atkVal}, AttackerPid = ${pid}, Mode = ${esc(ruleMode)}, DamageMult = ${toFloatStr(v.damageMult, 0.5)}, VictimScope = ${vicScope}, VictimValue = ${vicVal}, VictimPid = ${pid} });`);
+          const atkPid = atkScopeRaw === 'player' ? pid : '0';
+          const vicPid = vicScopeRaw === 'player' ? pid : '0';
+          out.push(`${pad}_ffRules.RemoveAll(r => r.AttackerScope == ${atkScope} && r.AttackerValue == ${atkVal} && r.AttackerPid == ${atkPid} && r.VictimScope == ${vicScope} && r.VictimValue == ${vicVal} && r.VictimPid == ${vicPid});`);
+          out.push(`${pad}_ffRules.Add(new FriendlyFireRule { AttackerScope = ${atkScope}, AttackerValue = ${atkVal}, AttackerPid = ${atkPid}, Mode = ${esc(ruleMode)}, DamageMult = ${toFloatStr(v.damageMult, 0.5)}, VictimScope = ${vicScope}, VictimValue = ${vicVal}, VictimPid = ${vicPid} });`);
           if (isLabApi && ruleMode !== 'deny') {
             out.push(`${pad}if (!_forcedFriendlyFire) { _forcedFriendlyFire = true; Server.FriendlyFire = true; }`);
           }
           break;
         }
         case 'actMute':
-          out.push(`${pad}foreach (${profile.playerType} p in ${renderTargetFor(v, hasPlayer, pVar)}) if (p != null) TrySetMuted(p, ${esc(String(v.scope || 'voice'))}, ${v.mode === 'unmute' ? 'false' : 'true'});`);
+          out.push(`${pad}foreach (${profile.playerType} p in ${renderTargetFor(v, hasPlayer, pVar, 'eventPlayer', hasAttacker)}) if (p != null) TrySetMuted(p, ${esc(String(v.scope || 'voice'))}, ${v.mode === 'unmute' ? 'false' : 'true'});`);
           break;
         case 'actKickBan':
-          out.push(`${pad}foreach (${profile.playerType} p in ${renderTargetFor(v, hasPlayer, pVar)}) if (p != null) TryKickOrBan(p, ${esc(String(v.action || 'kick'))}, ${toInt(v.minutes, 10, 1, 525600)}, ${esc(String(v.reason || 'Removed'))});`);
+          out.push(`${pad}foreach (${profile.playerType} p in ${renderTargetFor(v, hasPlayer, pVar, 'eventPlayer', hasAttacker)}) if (p != null) TryKickOrBan(p, ${esc(String(v.action || 'kick'))}, ${toInt(v.minutes, 10, 1, 525600)}, ${esc(String(v.reason || 'Removed'))});`);
           break;
         case 'actSpawnDummy':
-          out.push(`${pad}SpawnDummySafe(${pRef}, ${esc(String(v.dummyName || 'Dummy'))}, ${profile.roleEnum}.${String(v.role || 'ClassD')}, ${esc(String(v.dest || 'eventPlayer'))}, ${toFloatStr(v.x, 0)}, ${toFloatStr(v.y, 1000)}, ${toFloatStr(v.z, 0)}, ${esc(String(v.customInfo || ''))}, ${toFloatStr(v.scale, 1)}, ${toInt(v.count, 1, 1, 10)});`);
+          out.push(`${pad}SpawnDummySafe(${pRef}, ${esc(String(v.dummyName || 'Dummy'))}, ${profile.roleEnum}.${String(v.role || 'ClassD')}, ${esc(String(v.dest || 'eventPlayer'))}, ${toFloatStr(v.x, 0)}, ${toFloatStr(v.y, 1000)}, ${toFloatStr(v.z, 0)}, ${toInt(v.count, 1, 1, 10)});`);
           break;
         case 'actSpawnWave': {
           const wt = String(v.waveType || 'foundation');
@@ -1371,16 +1458,8 @@ export function generatePluginCode(
           out.push(`${pad}TryDoors(${esc(String(v.action || 'openAll'))}, ${esc(String(v.zone || 'All'))});`);
           break;
         case 'ctlIf': {
-          const teamExpr = (playerExpr: string, teamVal: string) => {
-            const tv = String(teamVal || 'FoundationForces');
-            if (tv === 'FoundationForces') return `(${playerExpr}.Role.ToString().StartsWith("Ntf") || ${playerExpr}.Role == ${profile.roleEnum}.FacilityGuard)`;
-            if (tv === 'ChaosInsurgency') return `${playerExpr}.Role.ToString().StartsWith("Chaos")`;
-            if (tv === 'SCPs') return `${playerExpr}.Role.ToString().StartsWith("Scp")`;
-            if (tv === 'ClassD') return `(${playerExpr}.Role == ${profile.roleEnum}.ClassD)`;
-            if (tv === 'Scientists') return `(${playerExpr}.Role == ${profile.roleEnum}.Scientist)`;
-            if (tv === 'Tutorial') return `(${playerExpr}.Role == ${profile.roleEnum}.Tutorial)`;
-            return `(${playerExpr}.Team.ToString() == ${esc(tv)})`;
-          };
+          const teamExpr = (playerExpr: string, teamVal: string) =>
+            `TeamMatches(${isLabApi ? `${playerExpr}.Team` : `${playerExpr}.Role.Team`}.ToString(), ${esc(String(teamVal || 'FoundationForces'))})`;
           const buildSingleCond = (
             mode: string,
             negate: boolean | undefined,
@@ -1409,7 +1488,7 @@ export function generatePluginCode(
             } else if (mode === 'playerTeam') {
               expr = hasPlayer ? `(${pVar} != null && ${teamExpr(pVar, String(vals.team || 'FoundationForces'))})` : 'false';
             } else if (mode === 'playerCustomRole') {
-              expr = hasPlayer ? `(${pVar} != null && GetCustomClassId(${pVar}) == ${esc(String(vals.customClassId || ''))})` : 'false';
+              expr = hasPlayer ? `(${pVar} != null && string.Equals(GetCustomClassId(${pVar}), ${esc(String(vals.customClassId || ''))}, StringComparison.OrdinalIgnoreCase))` : 'false';
             } else if (mode === 'playerFlag') {
               expr = hasPlayer ? `(${pVar} != null && CheckPlayerFlag(${pVar}, ${esc(String(vals.flag || 'IsHuman'))}))` : 'false';
             } else if (mode === 'itemHeld') {
@@ -1588,11 +1667,18 @@ export function generatePluginCode(
           }
           break;
         case 'ctlRandomChance': {
-          const min = toInt(v.minPct, 0, 0, 100);
-          const max = toInt(v.maxPct, 25, 0, 100);
+          const rawMin = toInt(v.minPct, 0, 0, 100);
+          const rawMax = toInt(v.maxPct, 25, 0, 100);
+          const lo = Math.min(rawMin, rawMax);
+          const hi = Math.max(rawMin, rawMax);
           const rollVar = `_roll_${key}_${idx}`;
-          out.push(`${pad}int ${rollVar} = _rng.Next(0, 101);`);
-          out.push(`${pad}if (${rollVar} >= ${min} && ${rollVar} <= ${max})`);
+          if (lo <= 0 && hi <= 0) {
+            out.push(`${pad}if (false) // 0% chance`);
+          } else {
+            const cmpLo = Math.max(1, lo);
+            out.push(`${pad}int ${rollVar} = _rng.Next(1, 101);`);
+            out.push(`${pad}if (${rollVar} >= ${cmpLo} && ${rollVar} <= ${hi})`);
+          }
           out.push(`${pad}{`);
           emitBody(node.body, pad + '    ', hasPlayer, pVar, `${key}_${idx}_t`, out, hasAttacker);
           out.push(`${pad}}`);
@@ -1600,6 +1686,29 @@ export function generatePluginCode(
             out.push(`${pad}else`);
             out.push(`${pad}{`);
             emitBody(node.elseBody, pad + '    ', hasPlayer, pVar, `${key}_${idx}_e`, out, hasAttacker);
+            out.push(`${pad}}`);
+          }
+          break;
+        }
+        case 'ctlRandomSplit': {
+          const outcomes: Array<{ label: string; body: BlockNode[] }> = [
+            { label: String(v.firstLabel || 'Outcome 1'), body: node.body },
+            ...(node.elseIfs || []).map((br, bi) => ({
+              label: String(br.label || `Outcome ${bi + 2}`),
+              body: br.body,
+            })),
+          ];
+          if (outcomes.length <= 1) {
+            out.push(`${pad}// Random Choice (1/1 = 100%): ${outcomes[0].label.replace(/[\r\n]/g, ' ')}`);
+            emitBody(outcomes[0].body, pad, hasPlayer, pVar, `${key}_${idx}_o0`, out, hasAttacker);
+          } else {
+            out.push(`${pad}switch (_rng.Next(0, ${outcomes.length})) // Equal odds: 1/${outcomes.length} (${(100 / outcomes.length).toFixed(1)}% each)`);
+            out.push(`${pad}{`);
+            outcomes.forEach((oc, oi) => {
+              out.push(`${pad}    case ${oi}: // ${oc.label.replace(/[\r\n]/g, ' ')}`);
+              emitBody(oc.body, pad + '        ', hasPlayer, pVar, `${key}_${idx}_o${oi}`, out, hasAttacker);
+              out.push(`${pad}        break;`);
+            });
             out.push(`${pad}}`);
           }
           break;
@@ -1790,8 +1899,7 @@ export function generatePluginCode(
           out.push(`${pad}${sanitizeVar(String(v.name || 'score'))} += ${toFloatStr(v.delta, 1)};`);
           break;
         case 'varSetString': {
-          const rawExpr = emitSmartText(node, String(v.value || ''), pRef, hasPlayer, pVar, pad, `sv_${key}_${idx}`, out);
-          const expr = v.cassieClean ? `${rawExpr}.Replace(":", " ").Replace("  ", " ").Trim()` : rawExpr;
+          const expr = emitSmartText(node, String(v.value || ''), pRef, hasPlayer, pVar, pad, `sv_${key}_${idx}`, out);
           const svName = sanitizeStrVar(String(v.name || 'text'));
           if (String(v.mode || 'set') === 'append') {
             const sepRaw = String(v.separator ?? '\\n').replace(/\\n/g, '\n');
@@ -1807,7 +1915,7 @@ export function generatePluginCode(
           if (action === 'clear') {
             out.push(`${pad}_playerGroups.Remove(${gName});`);
           } else {
-            const tExpr = renderTargetFor(v, hasPlayer, pVar, 'spectators');
+            const tExpr = renderTargetFor(v, hasPlayer, pVar, 'spectators', hasAttacker);
             if (action === 'replace') {
               const pgVar = `_pg_${key}_${idx}`;
               out.push(`${pad}var ${pgVar} = new HashSet<int>();`);
@@ -1976,6 +2084,10 @@ export function generatePluginCode(
     if (!evMap) return;
     const isCustomFirearmHit = node.type === 'evCustomFirearmHit';
     const isHitEvent = isCustomFirearmHit || (node.type === 'evItemClass' && String(v.action || 'used') === 'hit') || (node.type === 'evSpecialItem' && String(v.action || 'fired') === 'hit');
+    const isLifecycleAttackerEvent =
+      node.type === 'evPlayerLifecycle' &&
+      ['hurt', 'death', 'customRoleDeath'].includes(String(v.event || ''));
+    const hasEventAttacker = isHitEvent || (isLifecycleAttackerEvent && usesAttackerTarget);
     const mName = `OnEvent_${evIdx}`;
     hookRegs.push(`            ${evMap.handler} += ${mName};`);
     hookUnregs.push(`            ${evMap.handler} -= ${mName};`);
@@ -1988,6 +2100,8 @@ export function generatePluginCode(
     if (isHitEvent) {
       methodLines.push(`            ${profile.playerType} attacker = ev.Attacker;`);
       methodLines.push('            if (attacker == null || attacker == player) return;');
+    } else if (isLifecycleAttackerEvent && usesAttackerTarget) {
+      methodLines.push(`            ${profile.playerType} attacker = ev.Attacker;`);
     }
     if (isCustomFirearmHit) {
       const cidRaw = String(v.customId || '').trim();
@@ -2055,9 +2169,28 @@ export function generatePluginCode(
     }
     if (node.type === 'evPlayerLifecycle' && String(v.event).startsWith('customRole')) {
       const rid = String(v.customRoleId || '').trim();
-      methodLines.push(rid ? `            if (GetCustomClassId(player) != ${esc(rid)}) return;` : '            if (string.IsNullOrEmpty(GetCustomClassId(player))) return;');
+      methodLines.push(rid ? `            if (!string.Equals(GetCustomClassId(player), ${esc(rid)}, StringComparison.OrdinalIgnoreCase)) return;` : '            if (string.IsNullOrEmpty(GetCustomClassId(player))) return;');
     }
-    emitBody(node.body, '            ', evMap.hasPlayer, 'player', `ev${evIdx}`, methodLines, isHitEvent);
+    if (node.type === 'evFacilityEvent' && (String(v.event || '') === 'waveRespawning' || String(v.event || '') === 'waveRespawned')) {
+      const wf = String(v.waveFilter || 'any');
+      if (wf !== 'any') {
+        methodLines.push(`            if (!WaveMatchesFilter(ev.Wave, ${esc(wf)})) return;`);
+      }
+      if (String(v.event || '') === 'waveRespawning' && Boolean(v.cancelWave)) {
+        methodLines.push('            ev.IsAllowed = false;');
+      }
+    }
+    if (node.type === 'evPlayerLifecycle' && String(v.event || 'join') === 'spawn' && containsInventoryAction(node.body)) {
+      methodLines.push('            // Delay inventory actions after PlayerEvents.Spawned so base-game loadout initialization does not overwrite granted items.');
+      methodLines.push('            var _spawnRole = player.Role;');
+      methodLines.push('            SafeCallDelayed(0.2f, () =>');
+      methodLines.push('            {');
+      methodLines.push('                if (player == null || player.Role != _spawnRole) return;');
+      emitBody(node.body, '                ', evMap.hasPlayer, 'player', `ev${evIdx}`, methodLines, hasEventAttacker);
+      methodLines.push('            });');
+    } else {
+      emitBody(node.body, '            ', evMap.hasPlayer, 'player', `ev${evIdx}`, methodLines, hasEventAttacker);
+    }
     methodLines.push('        }');
     methodLines.push('');
   });
@@ -2125,7 +2258,8 @@ export function generatePluginCode(
     usesMicroHidChargePoll ||
     usesKeybinds ||
     usesDisplayKit ||
-    usesPlayerGroups;
+    usesPlayerGroups ||
+    usesFfRules;
   if (needsRoundReset) {
     const resetHandler = isLabApi ? 'ServerEvents.WaitingForPlayers' : 'ServerEvents.RestartingRound';
     hookRegs.push(`            ${resetHandler} += OnAutoRoundReset;`);
@@ -2164,7 +2298,7 @@ export function generatePluginCode(
     if (usesDoors || usesForEachDoors) usings.add('Interactables.Interobjects.DoorUtils');
     if (usesLights || usesDoors || usesForEachRooms || usesForEachDoors) usings.add('MapGeneration');
     if (usesFirearm) usings.add('InventorySystem.Items.Firearms.Attachments');
-    if (usesWave || usesWaveInfo || usesForEachPickups) usings.add('LabApi.Features.Wrappers');
+    if (usesWave || usesWaveInfo || usesWaveFilter || usesForEachPickups) usings.add('LabApi.Features.Wrappers');
   } else {
     if (usesFirearm) usings.add('InventorySystem.Items.Firearms.Attachments');
   }
@@ -2214,10 +2348,13 @@ export function generatePluginCode(
   }
   if (usesCustomItems) lines.push('        private readonly Dictionary<ushort, string> _customItemSerials = new Dictionary<ushort, string>();');
   if (usesItemGlow) {
-    lines.push('        private readonly Dictionary<string, (UnityEngine.Color Color, float Thickness, float Range, string Mode, float RefreshRate)> _itemGlows = new Dictionary<string, (UnityEngine.Color, float, float, string, float)>();');
+    lines.push('        private readonly Dictionary<string, (UnityEngine.Color Color, float Thickness, string Mode, float RefreshRate)> _itemGlows = new Dictionary<string, (UnityEngine.Color, float, string, float)>();');
     if (isLabApi) {
       lines.push('        private readonly HashSet<ushort> _activeGlowPickups = new HashSet<ushort>();');
+      lines.push('        private readonly Dictionary<ushort, (UnityEngine.Color Color, float Thickness)> _appliedGlowState = new Dictionary<ushort, (UnityEngine.Color, float)>();');
+      lines.push('        private readonly Dictionary<ushort, DateTime> _glowNextRefresh = new Dictionary<ushort, DateTime>();');
       lines.push('        private bool _glowLoopRunning = false;');
+      lines.push('        private bool _glowJoinSyncPending = false;');
       lines.push(`        private float _glowRefreshSeconds = ${toFloatStr(glowIntervalSeconds, 3)};`);
     }
   }
@@ -2231,10 +2368,11 @@ export function generatePluginCode(
   }
   if (usesCustomClasses) {
     lines.push('        private readonly Dictionary<int, string> _playerCustomClasses = new Dictionary<int, string>();');
-    lines.push('        private readonly Dictionary<string, string> _customClassNames = new Dictionary<string, string>();');
+    lines.push('        private readonly Dictionary<string, string> _customClassNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);');
     lines.push('        private readonly HashSet<int> _assigningCustomClass = new HashSet<int>();');
-    lines.push('        private readonly HashSet<string> _customClassClearOnDeath = new HashSet<string>();');
-    lines.push('        private readonly HashSet<string> _customClassClearOnRoleChange = new HashSet<string>();');
+    lines.push('        private readonly Dictionary<int, int> _customClassAssignSeq = new Dictionary<int, int>();');
+    lines.push('        private readonly HashSet<string> _customClassClearOnDeath = new HashSet<string>(StringComparer.OrdinalIgnoreCase);');
+    lines.push('        private readonly HashSet<string> _customClassClearOnRoleChange = new HashSet<string>(StringComparer.OrdinalIgnoreCase);');
   }
   if (usesPlayerGroups) {
     lines.push('        private readonly Dictionary<string, HashSet<int>> _playerGroups = new Dictionary<string, HashSet<int>>(StringComparer.OrdinalIgnoreCase);');
@@ -2293,7 +2431,10 @@ export function generatePluginCode(
   if (usesMicroHidChargePoll) lines.push('            _microChargeMonRunning = false;');
   if (usesItemGlow && isLabApi) {
     lines.push('            _glowLoopRunning = false;');
+    lines.push('            _glowJoinSyncPending = false;');
     lines.push('            _activeGlowPickups.Clear();');
+    lines.push('            _appliedGlowState.Clear();');
+    lines.push('            _glowNextRefresh.Clear();');
   }
   if (usesFirearmMagCap && isLabApi) {
     lines.push('            _magCapLoopRunning = false;');
@@ -2338,7 +2479,10 @@ export function generatePluginCode(
     if (usesCustomItems) lines.push('            _customItemSerials.Clear();');
     if (usesItemGlow && isLabApi) {
       lines.push('            _glowLoopRunning = false;');
+      lines.push('            _glowJoinSyncPending = false;');
       lines.push('            _activeGlowPickups.Clear();');
+      lines.push('            _appliedGlowState.Clear();');
+      lines.push('            _glowNextRefresh.Clear();');
     }
     if (usesFirearmDamage) lines.push('            _firearmDamageMult.Clear();');
     if (usesFirearmMagCap) {
@@ -2354,6 +2498,7 @@ export function generatePluginCode(
     if (usesCustomClasses) {
       lines.push('            _playerCustomClasses.Clear();');
       lines.push('            _assigningCustomClass.Clear();');
+      lines.push('            _customClassAssignSeq.Clear();');
       lines.push('            _customClassClearOnDeath.Clear();');
       lines.push('            _customClassClearOnRoleChange.Clear();');
     }
@@ -2364,6 +2509,7 @@ export function generatePluginCode(
       lines.push('            _microChargeLastSerial.Clear();');
     }
     if (usesKeybinds && isLabApi) lines.push('            _keybindCooldown.Clear();');
+    if (usesFfRules) lines.push('            _ffRules.RemoveAll(r => r.AttackerScope == "player" || r.VictimScope == "player");');
     if (usesDisplayKit) lines.push('            foreach (var k in _dkCanvases.Keys.ToList()) HideDisplayKitCanvas(k);');
     lines.push('        }');
   }
@@ -2528,28 +2674,69 @@ export function generatePluginCode(
     lines.push('                var dur = Round.Duration;');
     lines.push('                var tp = target ?? p;');
     lines.push('                string rt = string.Format("{0:00}:{1:00}", (int)Math.Max(0, dur.TotalMinutes), Math.Max(0, dur.Seconds));');
+    lines.push('                string nowStr = DateTime.Now.ToString("HH:mm:ss");');
+    lines.push(`                string onlineStr = ${profile.readyListExpr}.Count().ToString();`);
+    lines.push('                string scpsStr = CountScps().ToString();');
+    lines.push('                string humansStr = CountHumans().ToString();');
+    lines.push('                string specsStr = CountSpectators().ToString();');
+    lines.push(`                string pCustom = ${usesCustomClasses ? 'GetCustomClassName(p)' : '"None"'};`);
+    lines.push(`                string tpCustom = ${usesCustomClasses ? 'GetCustomClassName(tp)' : '"None"'};`);
+    lines.push('                string pName = p?.Nickname ?? "Player";');
+    lines.push('                string pRole = p?.Role.ToString() ?? "None";');
+    lines.push('                string tpName = tp?.Nickname ?? "Player";');
+    lines.push('                string tpRole = tp?.Role.ToString() ?? "None";');
+    lines.push('                string hpStr = p != null ? ((int)p.Health).ToString() : "0";');
+    lines.push('                string maxHpStr = p != null ? ((int)p.MaxHealth).ToString() : "0";');
+    lines.push('                string ahpStr = p != null ? ((int)p.ArtificialHealth).ToString() : "0";');
     lines.push('                string r = text');
-    lines.push('                    .Replace("[player]", p?.Nickname ?? "Player").Replace("{player}", p?.Nickname ?? "Player")');
-    lines.push('                    .Replace("[role]", p?.Role.ToString() ?? "None").Replace("{role}", p?.Role.ToString() ?? "None")');
-    lines.push(`                    .Replace("[customClass]", ${usesCustomClasses ? 'GetCustomClassName(p)' : '"None"'}).Replace("{customClass}", ${usesCustomClasses ? 'GetCustomClassName(p)' : '"None"'})`);
-    lines.push('                    .Replace("[targetPlayer]", tp?.Nickname ?? "Player").Replace("{targetPlayer}", tp?.Nickname ?? "Player")');
-    lines.push('                    .Replace("[targetRole]", tp?.Role.ToString() ?? "None").Replace("{targetRole}", tp?.Role.ToString() ?? "None")');
-    lines.push(`                    .Replace("[targetCustomRole]", ${usesCustomClasses ? 'GetCustomClassName(tp)' : '"None"'}).Replace("{targetCustomRole}", ${usesCustomClasses ? 'GetCustomClassName(tp)' : '"None"'})`);
-    lines.push('                    .Replace("[hp]", p != null ? ((int)p.Health).ToString() : "0").Replace("{hp}", p != null ? ((int)p.Health).ToString() : "0")');
-    lines.push('                    .Replace("[maxHp]", p != null ? ((int)p.MaxHealth).ToString() : "0").Replace("{maxHp}", p != null ? ((int)p.MaxHealth).ToString() : "0")');
-    lines.push('                    .Replace("[ahp]", p != null ? ((int)p.ArtificialHealth).ToString() : "0").Replace("{ahp}", p != null ? ((int)p.ArtificialHealth).ToString() : "0")');
-    lines.push('                    .Replace("[time]", DateTime.Now.ToString("HH:mm:ss")).Replace("{time}", DateTime.Now.ToString("HH:mm:ss"))');
+    lines.push('                    .Replace("[player]", pName).Replace("{player}", pName)');
+    lines.push('                    .Replace("[role]", pRole).Replace("{role}", pRole)');
+    lines.push('                    .Replace("[customClass]", pCustom).Replace("{customClass}", pCustom)');
+    lines.push('                    .Replace("[customRole]", pCustom).Replace("{customRole}", pCustom)');
+    lines.push('                    .Replace("[targetPlayer]", tpName).Replace("{targetPlayer}", tpName)');
+    lines.push('                    .Replace("[targetRole]", tpRole).Replace("{targetRole}", tpRole)');
+    lines.push('                    .Replace("[targetCustomRole]", tpCustom).Replace("{targetCustomRole}", tpCustom)');
+    lines.push('                    .Replace("[hp]", hpStr).Replace("{hp}", hpStr)');
+    lines.push('                    .Replace("[maxHp]", maxHpStr).Replace("{maxHp}", maxHpStr)');
+    lines.push('                    .Replace("[ahp]", ahpStr).Replace("{ahp}", ahpStr)');
+    lines.push('                    .Replace("[time]", nowStr).Replace("{time}", nowStr)');
     lines.push('                    .Replace("[roundTime]", rt).Replace("{roundTime}", rt)');
-    lines.push(`                    .Replace("[online]", ${profile.readyListExpr}.Count().ToString()).Replace("{online}", ${profile.readyListExpr}.Count().ToString()).Replace("[playersOnline]", ${profile.readyListExpr}.Count().ToString()).Replace("{playersOnline}", ${profile.readyListExpr}.Count().ToString())`);
-    lines.push('                    .Replace("[SCPsLeft]", CountScps().ToString()).Replace("{SCPsLeft}", CountScps().ToString())');
-    lines.push('                    .Replace("[humansLeft]", CountHumans().ToString()).Replace("{humansLeft}", CountHumans().ToString())');
-    lines.push('                    .Replace("[specCount]", CountSpectators().ToString()).Replace("{specCount}", CountSpectators().ToString());');
+    lines.push('                    .Replace("[online]", onlineStr).Replace("{online}", onlineStr).Replace("[playersOnline]", onlineStr).Replace("{playersOnline}", onlineStr)');
+    lines.push('                    .Replace("[SCPsLeft]", scpsStr).Replace("{SCPsLeft}", scpsStr)');
+    lines.push('                    .Replace("[humansLeft]", humansStr).Replace("{humansLeft}", humansStr)');
+    lines.push('                    .Replace("[specCount]", specsStr).Replace("{specCount}", specsStr);');
     if (usesForEach) {
       lines.push('                r = r.Replace("[loopItem]", _loopItem ?? "").Replace("{loopItem}", _loopItem ?? "").Replace("[loopIndex]", _loopIndex ?? "0").Replace("{loopIndex}", _loopIndex ?? "0").Replace("[loopValue]", _loopValue ?? "").Replace("{loopValue}", _loopValue ?? "").Replace("[loopDuration]", _loopDuration ?? "").Replace("{loopDuration}", _loopDuration ?? "");');
     }
+    const reservedPlaceholders = new Set([
+      'player', 'role', 'customclass', 'customrole',
+      'targetplayer', 'targetrole', 'targetcustomrole',
+      'hp', 'maxhp', 'ahp', 'time', 'roundtime',
+      'online', 'playersonline', 'scpsleft', 'humansleft', 'speccount',
+      'loopitem', 'loopindex', 'loopvalue', 'loopduration',
+    ]);
+    const claimedBare = new Set<string>();
     strVars.forEach((sv) => {
       const clean = sv.slice(2);
-      lines.push(`                r = r.Replace("[str:${clean}]", ${sv} ?? "").Replace("{str:${clean}}", ${sv} ?? "");`);
+      const lower = clean.toLowerCase();
+      let line = `                r = r.Replace("[str:${clean}]", ${sv} ?? "").Replace("{str:${clean}}", ${sv} ?? "")`;
+      if (!reservedPlaceholders.has(lower) && !claimedBare.has(lower)) {
+        claimedBare.add(lower);
+        line += `.Replace("[${clean}]", ${sv} ?? "").Replace("{${clean}}", ${sv} ?? "")`;
+      }
+      lines.push(`${line};`);
+    });
+    numVars.forEach((nv) => {
+      const clean = nv.slice(2);
+      const lower = clean.toLowerCase();
+      const expr = `((Math.Abs(${nv} % 1f) < 0.0001f) ? ((int)${nv}).ToString() : ${nv}.ToString("0.##"))`;
+      lines.push(`                string _nv_${clean} = ${expr};`);
+      let line = `                r = r.Replace("[var:${clean}]", _nv_${clean}).Replace("{var:${clean}}", _nv_${clean})`;
+      if (!reservedPlaceholders.has(lower) && !claimedBare.has(lower)) {
+        claimedBare.add(lower);
+        line += `.Replace("[${clean}]", _nv_${clean}).Replace("{${clean}}", _nv_${clean})`;
+      }
+      lines.push(`${line};`);
     });
     lines.push('                return r;');
     lines.push('            } catch { return text; }');
@@ -2994,29 +3181,41 @@ export function generatePluginCode(
   // ==================== ITEM OUTLINES (GLOW) ====================
   if (usesItemGlow) {
     if (isLabApi) {
-      lines.push('        private static void ApplyPickupOutline(Pickup pickup, UnityEngine.Color col, float thickness)');
+      lines.push('        private void RemoveGlowTracking(ushort serial)');
       lines.push('        {');
-      lines.push('            if (pickup == null || pickup.IsDestroyed) return;');
+      lines.push('            _activeGlowPickups.Remove(serial);');
+      lines.push('            _appliedGlowState.Remove(serial);');
+      lines.push('            _glowNextRefresh.Remove(serial);');
+      lines.push('        }');
+      lines.push('        private void ApplyPickupOutline(Pickup pickup, UnityEngine.Color col, float thickness, bool force = false)');
+      lines.push('        {');
+      lines.push('            if (pickup == null || pickup.IsDestroyed || pickup.Serial == 0) return;');
+      lines.push('            float thick = Math.Max(0.5f, thickness);');
+      lines.push('            if (!force && _appliedGlowState.TryGetValue(pickup.Serial, out var applied) && applied.Color == col && Math.Abs(applied.Thickness - thick) < 0.01f) return;');
       lines.push('            pickup.RemoveAllOutlines();');
-      lines.push('            pickup.TryAddOutline(new OutlineEffect(0, col, Math.Max(0.5f, thickness), 0f, true, false, null));');
+      lines.push('            pickup.TryAddOutline(new OutlineEffect(0, col, thick, 0f, true, false, null));');
+      lines.push('            _appliedGlowState[pickup.Serial] = (col, thick);');
       lines.push('        }');
       lines.push('        private bool HasIntervalGlowConfig()');
       lines.push('        {');
       lines.push('            foreach (var cfg in _itemGlows.Values) if (cfg.Mode == "interval") return true;');
       lines.push('            return false;');
       lines.push('        }');
-      lines.push('        private void StartGlowRefreshLoop()');
+      lines.push('        private void StartGlowRefreshLoop(float delaySeconds = -1f)');
       lines.push('        {');
-      lines.push('            // Only runs a timed refresh loop when at least one glow config selects "interval" mode.');
-      lines.push('            // Default "event" mode uses PickupCreated, DroppedItem, and PlayerEvents.Joined with zero idle polling.');
+      lines.push('            // Only runs when at least one active pickup uses "interval" mode.');
+      lines.push('            // Default "event" mode applies outlines once per pickup when needed, with zero idle polling.');
       lines.push('            if (_glowLoopRunning || _activeGlowPickups.Count == 0 || !HasIntervalGlowConfig()) return;');
       lines.push('            _glowLoopRunning = true;');
-      lines.push('            Timing.CallDelayed(Math.Max(0.5f, _glowRefreshSeconds), RefreshTrackedGlowPickups);');
+      lines.push('            float wait = delaySeconds > 0f ? Math.Max(0.5f, Math.Min(30f, delaySeconds)) : Math.Max(0.5f, _glowRefreshSeconds);');
+      lines.push('            Timing.CallDelayed(wait, RefreshTrackedGlowPickups);');
       lines.push('        }');
       lines.push('        private void RefreshTrackedGlowPickups()');
       lines.push('        {');
       lines.push('            if (!_glowLoopRunning) return;');
       lines.push('            bool anyInterval = false;');
+      lines.push('            DateTime now = DateTime.UtcNow;');
+      lines.push('            double nextWait = 30.0;');
       lines.push('            try');
       lines.push('            {');
       lines.push('                foreach (ushort serial in _activeGlowPickups.ToList())');
@@ -3024,34 +3223,58 @@ export function generatePluginCode(
       lines.push('                    var pk = Pickup.Get(serial);');
       lines.push('                    if (pk == null || pk.IsDestroyed || !_customItemSerials.TryGetValue(serial, out string cid) || !_itemGlows.TryGetValue(cid, out var cfg))');
       lines.push('                    {');
-      lines.push('                        _activeGlowPickups.Remove(serial);');
+      lines.push('                        RemoveGlowTracking(serial);');
       lines.push('                        continue;');
       lines.push('                    }');
-      lines.push('                    if (cfg.Mode == "interval") { anyInterval = true; ApplyPickupOutline(pk, cfg.Color, cfg.Thickness); }');
+      lines.push('                    if (cfg.Mode != "interval") { _glowNextRefresh.Remove(serial); continue; }');
+      lines.push('                    anyInterval = true;');
+      lines.push('                    if (!_glowNextRefresh.TryGetValue(serial, out DateTime due) || now >= due)');
+      lines.push('                    {');
+      lines.push('                        ApplyPickupOutline(pk, cfg.Color, cfg.Thickness, true);');
+      lines.push('                        due = now.AddSeconds(cfg.RefreshRate);');
+      lines.push('                        _glowNextRefresh[serial] = due;');
+      lines.push('                    }');
+      lines.push('                    double rem = (due - now).TotalSeconds;');
+      lines.push('                    if (rem < nextWait) nextWait = rem;');
       lines.push('                }');
       lines.push('            } catch (Exception ex) { LogInfo("ItemOutline refresh error: " + ex.Message); }');
       lines.push('            if (_activeGlowPickups.Count > 0 && _glowLoopRunning && anyInterval)');
-      lines.push('                Timing.CallDelayed(Math.Max(0.5f, _glowRefreshSeconds), RefreshTrackedGlowPickups);');
+      lines.push('                Timing.CallDelayed(Math.Max(0.5f, Math.Min(30f, (float)nextWait)), RefreshTrackedGlowPickups);');
       lines.push('            else');
       lines.push('                _glowLoopRunning = false;');
       lines.push('        }');
-      lines.push('        private void SetCustomItemGlowConfig(string cid, bool on, string color, float intensity, float range, string mode = "event", float refreshRate = 3f)');
+      lines.push('        private void SetCustomItemGlowConfig(string cid, bool on, string color, float intensity, string mode = "event", float refreshRate = 3f)');
       lines.push('        {');
       lines.push('            if (!UnityEngine.ColorUtility.TryParseHtmlString(color, out UnityEngine.Color col)) col = UnityEngine.Color.cyan;');
       lines.push('            float thick = Math.Max(0.5f, Math.Min(10f, intensity));');
       lines.push('            string cleanMode = mode == "interval" ? "interval" : "event";');
       lines.push('            float cleanRate = Math.Max(0.5f, Math.Min(30f, refreshRate));');
-      lines.push('            if (cleanMode == "interval") _glowRefreshSeconds = Math.Min(_glowRefreshSeconds, cleanRate);');
-      lines.push('            if (on) _itemGlows[cid] = (col, thick, range, cleanMode, cleanRate); else _itemGlows.Remove(cid);');
+      lines.push('            if (on) _itemGlows[cid] = (col, thick, cleanMode, cleanRate); else _itemGlows.Remove(cid);');
+      lines.push('            float minInterval = _itemGlows.Values.Where(x => x.Mode == "interval").Select(x => x.RefreshRate).DefaultIfEmpty(3f).Min();');
+      lines.push('            _glowRefreshSeconds = Math.Max(0.5f, Math.Min(30f, minInterval));');
+      lines.push('            if (!on && !HasIntervalGlowConfig()) _glowLoopRunning = false;');
       lines.push('            try');
       lines.push('            {');
+      lines.push('                DateTime now = DateTime.UtcNow;');
+      lines.push('                bool anyTrackedForCfg = false;');
       lines.push('                foreach (var pk in Pickup.List.ToList())');
       lines.push('                {');
       lines.push('                    if (pk == null || pk.IsDestroyed || !_customItemSerials.TryGetValue(pk.Serial, out string mcid) || mcid != cid) continue;');
-      lines.push('                    if (on) { ApplyPickupOutline(pk, col, thick); _activeGlowPickups.Add(pk.Serial); }');
-      lines.push('                    else { _activeGlowPickups.Remove(pk.Serial); pk.RemoveAllOutlines(); }');
+      lines.push('                    if (on)');
+      lines.push('                    {');
+      lines.push('                        anyTrackedForCfg = true;');
+      lines.push('                        _activeGlowPickups.Add(pk.Serial);');
+      lines.push('                        ApplyPickupOutline(pk, col, thick);');
+      lines.push('                        if (cleanMode == "interval") _glowNextRefresh[pk.Serial] = now.AddSeconds(cleanRate);');
+      lines.push('                        else _glowNextRefresh.Remove(pk.Serial);');
+      lines.push('                    }');
+      lines.push('                    else if (_activeGlowPickups.Contains(pk.Serial) || _appliedGlowState.ContainsKey(pk.Serial))');
+      lines.push('                    {');
+      lines.push('                        RemoveGlowTracking(pk.Serial);');
+      lines.push('                        pk.RemoveAllOutlines();');
+      lines.push('                    }');
       lines.push('                }');
-      lines.push('                if (on && cleanMode == "interval" && _activeGlowPickups.Count > 0) StartGlowRefreshLoop();');
+      lines.push('                if (on && cleanMode == "interval" && anyTrackedForCfg) StartGlowRefreshLoop(cleanRate);');
       lines.push('            } catch (Exception ex) { LogInfo("ItemOutline sync error: " + ex.Message); }');
       lines.push('        }');
       lines.push('        private void TryApplyGlowForPickup(Pickup pickup)');
@@ -3061,29 +3284,46 @@ export function generatePluginCode(
       lines.push('            if (!_itemGlows.TryGetValue(cid, out var cfg)) return;');
       lines.push('            _activeGlowPickups.Add(pickup.Serial);');
       lines.push('            ApplyPickupOutline(pickup, cfg.Color, cfg.Thickness);');
-      lines.push('            Timing.CallDelayed(0.15f, () => { try { if (pickup != null && !pickup.IsDestroyed && _activeGlowPickups.Contains(pickup.Serial)) ApplyPickupOutline(pickup, cfg.Color, cfg.Thickness); } catch { } });');
-      lines.push('            if (cfg.Mode == "interval") StartGlowRefreshLoop();');
+      lines.push('            if (cfg.Mode == "interval")');
+      lines.push('            {');
+      lines.push('                _glowNextRefresh[pickup.Serial] = DateTime.UtcNow.AddSeconds(cfg.RefreshRate);');
+      lines.push('                StartGlowRefreshLoop(cfg.RefreshRate);');
+      lines.push('            }');
       lines.push('        }');
       lines.push('        private void OnAutoItemGlowPlayerJoined(PlayerJoinedEventArgs ev)');
       lines.push('        {');
-      lines.push('            _ = ev;');
-      lines.push('            if (_activeGlowPickups.Count == 0) return;');
+      lines.push('            if (ev.Player == null || _activeGlowPickups.Count == 0 || _glowJoinSyncPending) return;');
+      lines.push('            // Coalesce burst joins into a single delayed sync so we never spam redundant outline packets.');
+      lines.push('            _glowJoinSyncPending = true;');
       lines.push('            Timing.CallDelayed(0.75f, () =>');
       lines.push('            {');
+      lines.push('                _glowJoinSyncPending = false;');
       lines.push('                try');
       lines.push('                {');
       lines.push('                    foreach (ushort serial in _activeGlowPickups.ToList())');
       lines.push('                    {');
       lines.push('                        var pk = Pickup.Get(serial);');
-      lines.push('                        if (pk == null || pk.IsDestroyed || !_customItemSerials.TryGetValue(serial, out string cid) || !_itemGlows.TryGetValue(cid, out var cfg)) { _activeGlowPickups.Remove(serial); continue; }');
-      lines.push('                        ApplyPickupOutline(pk, cfg.Color, cfg.Thickness);');
+      lines.push('                        if (pk == null || pk.IsDestroyed || !_customItemSerials.TryGetValue(serial, out string cid) || !_itemGlows.TryGetValue(cid, out var cfg)) { RemoveGlowTracking(serial); continue; }');
+      lines.push('                        ApplyPickupOutline(pk, cfg.Color, cfg.Thickness, true);');
       lines.push('                    }');
       lines.push('                } catch { }');
       lines.push('            });');
       lines.push('        }');
       lines.push('        private void OnAutoItemGlowDrop(PlayerDroppedItemEventArgs ev) { try { TryApplyGlowForPickup(ev.Pickup); } catch { } }');
       lines.push('        private void OnAutoItemGlowPickupCreated(PickupCreatedEventArgs ev) { try { TryApplyGlowForPickup(ev.Pickup); } catch { } }');
-      lines.push('        private void OnAutoItemGlowPickedUp(PlayerPickedUpItemEventArgs ev) { try { if (ev.Item != null) { _activeGlowPickups.Remove(ev.Item.Serial); var pk = Pickup.Get(ev.Item.Serial); if (pk != null && !pk.IsDestroyed) pk.RemoveAllOutlines(); } } catch { } }');
+      lines.push('        private void OnAutoItemGlowPickedUp(PlayerPickedUpItemEventArgs ev)');
+      lines.push('        {');
+      lines.push('            try');
+      lines.push('            {');
+      lines.push('                if (ev.Item == null) return;');
+      lines.push('                ushort serial = ev.Item.Serial;');
+      lines.push('                bool wasTracked = _activeGlowPickups.Contains(serial) || _appliedGlowState.ContainsKey(serial);');
+      lines.push('                if (!wasTracked) return;');
+      lines.push('                RemoveGlowTracking(serial);');
+      lines.push('                var pk = Pickup.Get(serial);');
+      lines.push('                if (pk != null && !pk.IsDestroyed) pk.RemoveAllOutlines();');
+      lines.push('            } catch { }');
+      lines.push('        }');
     } else {
       lines.push('        private void SetCustomItemGlowConfig(string cid, bool on, string color, float intensity, float range, string mode = "event", float refreshRate = 3f)');
       lines.push('        {');
@@ -3165,7 +3405,12 @@ export function generatePluginCode(
   if (usesCustomClasses) {
     lines.push(`        private string GetCustomClassId(${profile.playerType} p) => p != null && _playerCustomClasses.TryGetValue(GetPid(p), out string c) ? c : "";`);
     lines.push(`        private string GetCustomClassName(${profile.playerType} p) { string c = GetCustomClassId(p); return _customClassNames.TryGetValue(c, out string n) ? n : c; }`);
-    lines.push(`        private void ClearCustomClass(${profile.playerType} p, bool clearInfo) { _playerCustomClasses.Remove(GetPid(p)); if (clearInfo) TrySetUserTag(p, "CustomInfo", "", ""); }`);
+    lines.push(`        private void ClearCustomClass(${profile.playerType} p, bool clearInfo)`);
+    lines.push('        {');
+    lines.push('            if (p == null) return;');
+    lines.push('            _playerCustomClasses.Remove(GetPid(p));');
+    lines.push('            if (clearInfo) TrySetUserTag(p, "CustomInfo", "", "");');
+    lines.push('        }');
     const loadouts = settings.loadoutTemplates || [];
     lines.push(`        private static void ApplyInventoryTemplate(${profile.playerType} player, string tpl)`);
     lines.push('        {');
@@ -3178,35 +3423,28 @@ export function generatePluginCode(
     });
     lines.push('            }');
     lines.push('        }');
-    lines.push(`        private void AssignCustomClassSafe(${profile.playerType} player, string id, string name, ${profile.roleEnum} baseRole, bool dontRespawn, string info, string dest, bool clearInv, bool clearAmmo, string tpl, float stamina, float maxHealth = 0f, float ahp = 0f, float hume = 0f, float scale = 1f, string effect = "", byte effectIntensity = 10, float effectDuration = 0f, bool clearOnDeath = true, bool clearOnRoleChange = true)`);
+    lines.push(`        private void AssignCustomClassSafe(${profile.playerType} player, string id, string name, ${profile.roleEnum} baseRole, bool dontRespawn, string info, string dest, bool clearInv, bool clearAmmo, string tpl, bool clearOnDeath = true, bool clearOnRoleChange = true)`);
     lines.push('        {');
     lines.push('            if (player == null) return;');
     lines.push('            int pid = GetPid(player);');
+    lines.push('            int seq = (_customClassAssignSeq.TryGetValue(pid, out int curSeq) ? curSeq : 0) + 1;');
+    lines.push('            _customClassAssignSeq[pid] = seq;');
     lines.push('            _playerCustomClasses[pid] = id; _customClassNames[id] = name;');
     lines.push('            if (clearOnDeath) _customClassClearOnDeath.Add(id); else _customClassClearOnDeath.Remove(id);');
     lines.push('            if (clearOnRoleChange) _customClassClearOnRoleChange.Add(id); else _customClassClearOnRoleChange.Remove(id);');
     lines.push('            Action apply = () =>');
     lines.push('            {');
+    lines.push('                if (!_customClassAssignSeq.TryGetValue(pid, out int activeSeq) || activeSeq != seq) return;');
     lines.push('                _assigningCustomClass.Remove(pid);');
     lines.push('                if (player == null) return;');
     lines.push('                if (clearInv) TryClearInventory(player, clearAmmo);');
     lines.push('                if (tpl != "none" && tpl != "empty") ApplyInventoryTemplate(player, tpl);');
-    lines.push('                if (maxHealth > 0f) { player.MaxHealth = maxHealth; player.Health = maxHealth; }');
-    lines.push('                if (ahp > 0f) player.ArtificialHealth = ahp;');
-    lines.push('                if (hume > 0f) player.HumeShield = hume;');
-    lines.push('                TryModifyStat(player, "Stamina", "set", stamina);');
-    if (usesScale) {
-      lines.push('                if (Math.Abs(scale - 1f) > 0.001f) TrySetScale(player, scale, scale, scale);');
-    }
-    if (usesEffects) {
-      lines.push('                if (!string.IsNullOrEmpty(effect)) TryEnableEffect(player, effect, effectIntensity, effectDuration);');
-    }
     lines.push('                if (!string.IsNullOrEmpty(info)) TrySetUserTag(player, "CustomInfo", info, "");');
     lines.push('                if (dest != "keep") TryTeleportPlayer(player, dest, 0f, 1000f, 0f);');
     if (customRoleAssignedBlocks.length > 0) {
       customRoleAssignedBlocks.forEach((blk, bi) => {
         const rid = String(blk.values.customRoleId || '').trim();
-        lines.push(rid ? `                if (id == ${esc(rid)}) {` : '                {');
+        lines.push(rid ? `                if (string.Equals(id, ${esc(rid)}, StringComparison.OrdinalIgnoreCase)) {` : '                {');
         emitBody(blk.body, '                    ', true, 'player', `cr_${bi}`, lines);
         lines.push('                }');
       });
@@ -3319,7 +3557,7 @@ export function generatePluginCode(
       lines.push('                "IsMuted" => p.IsMuted,');
       lines.push('                "IsIntercomMuted" => VoiceChat.VoiceChatMutes.GetFlags(p.ReferenceHub).HasFlag(VoiceChat.VcMuteFlags.LocalIntercom),');
       lines.push('                "IsDisarmed" => p.IsDisarmed,');
-      lines.push('                "IsSpawnProtected" => p.ActiveEffects.Any(e => e.GetType().Name.Contains("SpawnProtected")),');
+      lines.push('                "IsSpawnProtected" => p.ActiveEffects.Any(e => e != null && e.GetType().Name.Contains("SpawnProtected")),');
       lines.push('                "IsAlive" => p.IsAlive,');
       lines.push('                "IsSCP" => p.IsSCP,');
       lines.push('                "IsHuman" => p.IsAlive && !p.IsSCP,');
@@ -3474,7 +3712,7 @@ export function generatePluginCode(
   }
 
   // ==================== FRIENDLY FIRE RULES ====================
-  if (usesFfRules) {
+  if (usesFfRules || usesTeamHelper) {
     lines.push('        private static bool TeamMatches(string actual, string wanted)');
     lines.push('        {');
     lines.push('            if (string.Equals(actual, wanted, StringComparison.OrdinalIgnoreCase)) return true;');
@@ -3486,6 +3724,8 @@ export function generatePluginCode(
     lines.push('            if (wanted == "Tutorial") return actual.Contains("OtherAlive") || actual.Contains("Tutorial");');
     lines.push('            return false;');
     lines.push('        }');
+  }
+  if (usesFfRules) {
     lines.push(`        private bool MatchesFfTarget(${profile.playerType} p, string scope, string val, int pid)`);
     lines.push('        {');
     lines.push('            if (p == null) return false;');
@@ -3581,7 +3821,7 @@ export function generatePluginCode(
 
   if (usesDummy) {
     if (isLabApi) {
-      lines.push('        private static void SpawnDummySafe(Player refPlayer, string name, RoleTypeId role, string dest, float x, float y, float z, string info, float scale, int count)');
+      lines.push('        private static void SpawnDummySafe(Player refPlayer, string name, RoleTypeId role, string dest, float x, float y, float z, int count)');
       lines.push('        {');
       lines.push('            int total = Math.Max(1, Math.Min(10, count));');
       lines.push('            for (int i = 0; i < total; i++)');
@@ -3599,25 +3839,8 @@ export function generatePluginCode(
       lines.push('                            dp.SetRole(role);');
       lines.push('                            if (dest == "eventPlayer" && refPlayer != null) dp.Position = refPlayer.Position + UnityEngine.Vector3.right * 1.5f;');
       lines.push('                            else if (dest != "keep") TryTeleportPlayer(dp, dest, x, y, z);');
-      lines.push('                            if (!string.IsNullOrEmpty(info)) dp.CustomInfo = info;');
-      lines.push('                            if (Math.Abs(scale - 1f) > 0.01f) dp.Scale = new UnityEngine.Vector3(scale, scale, scale);');
       lines.push('                        } catch (Exception ex) { LogInfo("SpawnDummy setup: " + ex.Message); }');
       lines.push('                    });');
-      lines.push('                } catch (Exception ex) { LogInfo("SpawnDummy error: " + ex.Message); }');
-      lines.push('            }');
-      lines.push('        }');
-    } else {
-      lines.push('        private static void SpawnDummySafe(Player refPlayer, string name, RoleTypeId role, string dest, float x, float y, float z, string info, float scale, int count)');
-      lines.push('        {');
-      lines.push('            int total = Math.Max(1, Math.Min(10, count));');
-      lines.push('            for (int i = 0; i < total; i++)');
-      lines.push('            {');
-      lines.push('                try');
-      lines.push('                {');
-      lines.push('                    string dName = total > 1 ? $"{name} {i + 1}" : name;');
-      lines.push('                    var hub = NetworkManagerUtils.Dummies.DummyUtils.SpawnDummy(dName);');
-      lines.push('                    var dp = Player.Get(hub);');
-      lines.push('                    if (dp != null) SafeCallDelayed(0.15f, () => { dp.Role.Set(role); if (dest == "eventPlayer" && refPlayer != null) dp.Position = refPlayer.Position + UnityEngine.Vector3.right * 1.5f; else if (dest != "keep") TryTeleportPlayer(dp, dest, x, y, z); if (!string.IsNullOrEmpty(info)) dp.CustomInfo = info; if (Math.Abs(scale - 1f) > 0.01f) dp.Scale = new UnityEngine.Vector3(scale, scale, scale); });');
       lines.push('                } catch (Exception ex) { LogInfo("SpawnDummy error: " + ex.Message); }');
       lines.push('            }');
       lines.push('        }');
@@ -3625,6 +3848,27 @@ export function generatePluginCode(
   }
 
   // ==================== RESPAWN WAVES & WAVE INFO ====================
+  if (isLabApi && usesWaveFilter) {
+    lines.push('        private static bool WaveMatchesFilter(RespawnWave wave, string filter)');
+    lines.push('        {');
+    lines.push('            if (wave == null) return false;');
+    lines.push('            string f = (filter ?? "any").ToLowerInvariant();');
+    lines.push('            if (f == "any") return true;');
+    lines.push('            bool isMini = wave is MiniRespawnWave;');
+    lines.push('            bool isChaos = ReferenceEquals(wave, RespawnWaves.PrimaryChaosWave) || ReferenceEquals(wave, RespawnWaves.MiniChaosWave) || wave.GetType().Name.IndexOf("Chaos", StringComparison.OrdinalIgnoreCase) >= 0;');
+    lines.push('            bool isFoundation = ReferenceEquals(wave, RespawnWaves.PrimaryMtfWave) || ReferenceEquals(wave, RespawnWaves.MiniMtfWave) || wave.GetType().Name.IndexOf("Ntf", StringComparison.OrdinalIgnoreCase) >= 0 || wave.GetType().Name.IndexOf("Mtf", StringComparison.OrdinalIgnoreCase) >= 0;');
+    lines.push('            return f switch');
+    lines.push('            {');
+    lines.push('                "foundation" => isFoundation && !isMini,');
+    lines.push('                "foundationmini" => isFoundation && isMini,');
+    lines.push('                "anyfoundation" => isFoundation,');
+    lines.push('                "chaos" => isChaos && !isMini,');
+    lines.push('                "chaosmini" => isChaos && isMini,');
+    lines.push('                "anychaos" => isChaos,');
+    lines.push('                _ => true,');
+    lines.push('            };');
+    lines.push('        }');
+  }
   if (isLabApi && (usesWave || usesWaveInfo)) {
     lines.push('        private static RespawnWave GetWaveByKey(string key)');
     lines.push('        {');
@@ -3695,6 +3939,7 @@ export function generatePluginCode(
     const lowTierArr = (settings.lowTierItems || []).map((id) => `${profile.itemEnum}.${id}`).join(', ');
     lines.push(`        private static readonly HashSet<${profile.itemEnum}> _lowTierItems = new HashSet<${profile.itemEnum}> { ${lowTierArr} };`);
     if (isLabApi) {
+      lines.push('        private static Type[] _cachedDecalTypes;');
       lines.push('        private static void TryCleanup(string kind, int maxCount)');
       lines.push('        {');
       lines.push('            try');
@@ -3716,12 +3961,12 @@ export function generatePluginCode(
       lines.push('                if (doGunDecals || doBloodDecals)');
       lines.push('                {');
       lines.push('                    int n = 0;');
-      lines.push('                    var decalTypes = AppDomain.CurrentDomain.GetAssemblies().SelectMany(a => { try { return a.GetTypes(); } catch { return Type.EmptyTypes; } }).Where(t => t.Name.IndexOf("Decal", StringComparison.OrdinalIgnoreCase) >= 0 && typeof(UnityEngine.Component).IsAssignableFrom(t));');
-      lines.push('                    foreach (var dt in decalTypes)');
+      lines.push('                    if (_cachedDecalTypes == null) _cachedDecalTypes = AppDomain.CurrentDomain.GetAssemblies().SelectMany(a => { try { return a.GetTypes(); } catch { return Type.EmptyTypes; } }).Where(t => t.Name.IndexOf("Decal", StringComparison.OrdinalIgnoreCase) >= 0 && typeof(UnityEngine.Component).IsAssignableFrom(t)).ToArray();');
+      lines.push('                    foreach (var dt in _cachedDecalTypes)');
       lines.push('                    {');
       lines.push('                        bool isBlood = dt.Name.IndexOf("Blood", StringComparison.OrdinalIgnoreCase) >= 0;');
       lines.push('                        if ((isBlood && !doBloodDecals) || (!isBlood && !doGunDecals)) continue;');
-      lines.push('                        foreach (var obj in UnityEngine.Object.FindObjectsByType(dt, UnityEngine.FindObjectsSortMode.None)) { if (n >= cap) break; if (obj is UnityEngine.Component c) { Mirror.NetworkServer.Destroy(c.gameObject); n++; } }');
+      lines.push('                        foreach (var obj in UnityEngine.Object.FindObjectsByType(dt, UnityEngine.FindObjectsSortMode.None)) { if (n >= cap) break; if (obj is UnityEngine.Component c && c != null && c.gameObject != null && c.gameObject.scene.IsValid() && Mirror.NetworkServer.active) { try { Mirror.NetworkServer.Destroy(c.gameObject); n++; } catch { } } }');
       lines.push('                    }');
       lines.push('                }');
       lines.push('            } catch (Exception ex) { LogInfo("Cleanup error: " + ex.Message); }');
@@ -3731,7 +3976,7 @@ export function generatePluginCode(
     }
   }
   if (usesCassie) {
-    lines.push('        private static string CleanCassieSubtitle(string msg) => System.Text.RegularExpressions.Regex.Replace(msg ?? "", @"\\b(yield_[\\d.]+|pitch_[\\d.]+|\\.g\\d+|jam_\\d+_\\d+)\\b", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase).Replace(" . ", ". ").Trim();');
+    lines.push('        private static string CleanCassieSubtitle(string msg) => System.Text.RegularExpressions.Regex.Replace(System.Text.RegularExpressions.Regex.Replace(msg ?? "", @"(?<!\\S)(yield_[\\d.]+|pitch_[\\d.]+|\\.g\\d+|jam_\\d+_\\d+)(?!\\S)", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase), @"\\s{2,}", " ").Replace(" . ", ". ").Trim();');
     if (isLabApi) {
       lines.push('        private static void TrySendCassie(string msg, bool noisy, bool subs, string customSubtitle = null) { try { string sub = !subs ? "" : (customSubtitle != null ? customSubtitle : CleanCassieSubtitle(msg)); Announcer.Message(msg, sub, noisy); } catch (Exception ex) { LogInfo("Announcer error: " + ex.Message); } }');
       lines.push('        private static void TryClearCassie() { try { Announcer.Clear(); } catch { } }');
@@ -3794,12 +4039,14 @@ export function generatePluginCode(
   }
 
   if (usesWebhook) {
-    lines.push('        private static string EscJson(string s) => (s ?? "").Replace("\\\\", "\\\\\\\\").Replace("\\"", "\\\\\\"").Replace("\\r", "").Replace("\\n", "\\\\n");');
+    lines.push('        private static readonly HttpClient _webhookClient = new HttpClient();');
+    lines.push('        private static string EscJson(string s) { var sb = new StringBuilder(); foreach (char ch in (s ?? "")) { if (ch == \'\\\\\') sb.Append("\\\\\\\\"); else if (ch == \'\\"\') sb.Append("\\\\\\""); else if (ch == \'\\n\') sb.Append("\\\\n"); else if (ch == \'\\t\') sb.Append("\\\\t"); else if (ch == \'\\r\') continue; else if (ch >= 0x20) sb.Append(ch); } return sb.ToString(); }');
     lines.push('        private static int ParseEmbedColor(string hex) { try { string clean = (hex ?? "").Trim().TrimStart(\'#\'); return clean.Length == 6 ? Convert.ToInt32(clean, 16) : 12744707; } catch { return 12744707; } }');
-    lines.push('        private static void SendWebhookAsync(string url, string title, string msg, string color, string username) { if (string.IsNullOrEmpty(url) || !url.StartsWith("http")) return; int dec = ParseEmbedColor(color); Task.Run(async () => { try { using var c = new HttpClient(); string json = $"{{\\"username\\":\\"{EscJson(username)}\\",\\"embeds\\":[{{\\"title\\":\\"{EscJson(title)}\\",\\"description\\":\\"{EscJson(msg)}\\",\\"color\\":{dec}}}]}}"; await c.PostAsync(url, new StringContent(json, Encoding.UTF8, "application/json")); } catch (Exception ex) { LogInfo("Webhook: " + ex.Message); } }); }');
+    lines.push('        private static void SendWebhookAsync(string url, string title, string msg, string color, string username) { if (string.IsNullOrEmpty(url) || !url.StartsWith("http")) return; int dec = ParseEmbedColor(color); Task.Run(async () => { try { string json = $"{{\\"username\\":\\"{EscJson(username)}\\",\\"embeds\\":[{{\\"title\\":\\"{EscJson(title)}\\",\\"description\\":\\"{EscJson(msg)}\\",\\"color\\":{dec}}}]}}"; using var content = new StringContent(json, Encoding.UTF8, "application/json"); await _webhookClient.PostAsync(url, content); } catch (Exception ex) { LogInfo("Webhook: " + ex.Message); } }); }');
   }
   if (usesWriteLog) {
-    lines.push('        private static void WriteLogFileSafe(string file, string msg) { try { File.AppendAllText(Path.Combine(Directory.GetCurrentDirectory(), Path.GetFileName(file)), $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {msg}\\n"); } catch (Exception ex) { LogInfo("LogFile: " + ex.Message); } }');
+    lines.push('        private static readonly object _logFileLock = new object();');
+    lines.push('        private static void WriteLogFileSafe(string file, string msg) { try { string safeName = Path.GetFileName((file ?? "").Trim()); if (string.IsNullOrEmpty(safeName)) safeName = "plugin-events.log"; string fullPath = Path.Combine(Directory.GetCurrentDirectory(), safeName); lock (_logFileLock) { File.AppendAllText(fullPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {msg}\\n"); } } catch (Exception ex) { LogInfo("LogFile: " + ex.Message); } }');
   }
 
   lines.push('    }');

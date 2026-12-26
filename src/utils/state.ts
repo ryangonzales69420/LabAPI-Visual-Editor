@@ -11,6 +11,7 @@ import type {
   ThemePreset,
 } from '../types/blocks';
 import { cloneBlockDeep, getDefaultEditorTemplates } from '../data/catalog';
+import type { LoopContext } from './cassieWords';
 
 // ---------- Settings & Defaults ----------
 
@@ -727,3 +728,139 @@ export function insertRelativeInTree(
       : undefined,
   }));
 }
+
+export interface ResolvedAbsEdges {
+  top?: number;
+  right?: number;
+  bottom?: number;
+  left?: number;
+  anchorX: 'auto' | 'left' | 'right';
+  anchorY: 'auto' | 'top' | 'bottom';
+}
+
+/**
+ * Resolves the exact absolute edge offsets emitted in BOTH the DisplayKit Studio
+ * preview and the generated LabAPI Unity UI Toolkit code, so 0px edges are never
+ * dropped and both views agree 1:1.
+ */
+export function resolveDisplayKitAbsEdges(el: DisplayKitElement): ResolvedAbsEdges {
+  const mt = Number(el.marginTop ?? 0) || 0;
+  const mr = Number(el.marginRight ?? 0) || 0;
+  const mb = Number(el.marginBottom ?? 0) || 0;
+  const ml = Number(el.marginLeft ?? 0) || 0;
+  const allZero = mt === 0 && mr === 0 && mb === 0 && ml === 0;
+
+  let anchorX: 'auto' | 'left' | 'right';
+  if (el.posX === 'left' || el.posX === 'right' || el.posX === 'auto') {
+    anchorX = el.posX;
+  } else if (mr !== 0 && ml === 0) {
+    anchorX = 'right';
+  } else if (ml !== 0) {
+    anchorX = 'left';
+  } else if (allZero) {
+    anchorX = 'left';
+  } else {
+    anchorX = 'auto';
+  }
+
+  let anchorY: 'auto' | 'top' | 'bottom';
+  if (el.posY === 'top' || el.posY === 'bottom' || el.posY === 'auto') {
+    anchorY = el.posY;
+  } else if (mb !== 0 && mt === 0) {
+    anchorY = 'bottom';
+  } else if (mt !== 0) {
+    anchorY = 'top';
+  } else if (allZero) {
+    anchorY = 'top';
+  } else {
+    anchorY = 'auto';
+  }
+
+  const out: ResolvedAbsEdges = { anchorX, anchorY };
+  if (anchorX === 'left') out.left = ml;
+  else if (anchorX === 'right') out.right = mr;
+  if (anchorY === 'top') out.top = mt;
+  else if (anchorY === 'bottom') out.bottom = mb;
+  return out;
+}
+
+export interface ProjectVarsInfo {
+  numVars: string[];
+  strVars: string[];
+}
+
+/** Collects all declared/referenced numeric and text variables across the script tree. */
+export function collectProjectVars(scripts: BlockNode[]): ProjectVarsInfo {
+  const numSet = new Set<string>();
+  const strSet = new Set<string>();
+  const walk = (nodes: BlockNode[]) => {
+    for (const node of nodes) {
+      const v = node.values;
+      if (node.type === 'varSet' || node.type === 'varChange') {
+        const name = String(v.name || '').trim().replace(/[^A-Za-z0-9_]/g, '');
+        if (name) numSet.add(name);
+      } else if (node.type === 'varSetString') {
+        const name = String(v.name || '').trim().replace(/[^A-Za-z0-9_]/g, '');
+        if (name) strSet.add(name);
+      }
+      if (node.body?.length) walk(node.body);
+      if (node.elseIfs?.length) {
+        for (const br of node.elseIfs) {
+          if (br.body?.length) walk(br.body);
+        }
+      }
+      if (node.elseBody?.length) walk(node.elseBody);
+    }
+  };
+  walk(scripts);
+  return {
+    numVars: Array.from(numSet).sort((a, b) => a.localeCompare(b)),
+    strVars: Array.from(strSet).sort((a, b) => a.localeCompare(b)),
+  };
+}
+
+/** Returns the innermost active loop context enclosing a target block node, if any. */
+export function findLoopContextForNode(
+  scripts: BlockNode[],
+  targetId: string,
+): LoopContext | undefined {
+  const walk = (nodes: BlockNode[], current?: LoopContext): LoopContext | undefined => {
+    for (const node of nodes) {
+      if (node.id === targetId) return current;
+      let nextCtx = current;
+      if (node.type === 'ctlForEach') {
+        nextCtx = {
+          kind: 'forEach',
+          source: String(node.values.source || 'playerEffects'),
+        };
+      } else if (node.type === 'ctlLoop') {
+        nextCtx = {
+          kind: 'loop',
+          varName: String(node.values.varName || 'i'),
+          start: Number(node.values.start ?? 0) || 0,
+          step: Math.max(1, Number(node.values.step ?? 1) || 1),
+          count: Number(node.values.count ?? 3) || 3,
+        };
+      }
+      if (node.body?.length) {
+        const found = walk(node.body, nextCtx);
+        if (found) return found;
+      }
+      if (node.elseIfs?.length) {
+        for (const br of node.elseIfs) {
+          if (br.body?.length) {
+            const found = walk(br.body, current);
+            if (found) return found;
+          }
+        }
+      }
+      if (node.elseBody?.length) {
+        const found = walk(node.elseBody, current);
+        if (found) return found;
+      }
+    }
+    return undefined;
+  };
+  return walk(scripts, undefined);
+}
+

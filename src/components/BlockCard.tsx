@@ -54,6 +54,7 @@ import {
   TARGET_GROUPS,
   TELEPORT_DESTINATIONS,
   WARHEAD_ACTIONS,
+  WAVE_FILTERS,
   WAVE_MODES,
   WAVE_TYPES,
   WEAPON_ATTACHMENTS,
@@ -71,10 +72,17 @@ import type {
   StringSegment,
 } from '../types/blocks';
 import {
+  checkCassieMessage,
+  getLoopTokensForContext,
+  replaceCassieToken,
+  type LoopContext,
+} from '../utils/cassieWords';
+import {
   renderRichTextPreview,
   RICH_TEXT_PRESETS,
   wrapSelectionWithTag,
 } from '../utils/richText';
+import type { ProjectVarsInfo } from '../utils/state';
 
 export interface DragPayload {
   kind: 'palette' | 'move';
@@ -92,6 +100,8 @@ interface BlockCardProps {
   diagnosticsByBlock: Record<string, Diagnostic[]>;
   dragPayload: DragPayload | null;
   loadoutTemplates?: LoadoutTemplate[];
+  projectVars?: ProjectVarsInfo;
+  loopContext?: LoopContext;
   onSelect: (id: string) => void;
   onUpdateValues: (id: string, patch: Record<string, string | number | boolean>) => void;
   onUpdateSegments?: (id: string, segments: StringSegment[]) => void;
@@ -156,6 +166,36 @@ const GroupedItemSelect: React.FC<{
   );
 };
 
+const DrawerSection: React.FC<{
+  label: string;
+  summary?: string;
+  defaultOpen?: boolean;
+  children: React.ReactNode;
+}> = ({ label, summary, defaultOpen = false, children }) => {
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <div className="w-full border border-[var(--border-subtle)] rounded-[2px] bg-[var(--bg-nested)]/60">
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((prev) => !prev);
+        }}
+        className="w-full px-2 py-1 flex items-center gap-1.5 text-[10.5px] text-[var(--text-muted)] hover:text-[var(--text-main)] hover:bg-[var(--bg-hover)]/50"
+      >
+        {open ? <ChevronDown className="w-3 h-3 shrink-0" /> : <ChevronRight className="w-3 h-3 shrink-0" />}
+        <span className="font-semibold">{label}</span>
+        {summary && !open && <span className="text-[10px] opacity-80 truncate ml-1">{summary}</span>}
+      </button>
+      {open && (
+        <div className="px-2 py-1.5 border-t border-[var(--border-subtle)] flex flex-wrap items-center gap-2 text-[11px]">
+          {children}
+        </div>
+      )}
+    </div>
+  );
+};
+
 // Unified text input with right-side "Advanced" button expanding inline IF/ELSE segments
 const SmartTextInput: React.FC<{
   value: string;
@@ -164,6 +204,8 @@ const SmartTextInput: React.FC<{
   advanced?: boolean;
   richText?: boolean;
   showAdvanced?: boolean;
+  projectVars?: ProjectVarsInfo;
+  loopContext?: LoopContext;
   onChangeValue: (val: string) => void;
   onToggleAdvanced?: (enabled: boolean) => void;
   onChangeSegments?: (segments: StringSegment[]) => void;
@@ -174,6 +216,8 @@ const SmartTextInput: React.FC<{
   advanced = false,
   richText = true,
   showAdvanced = true,
+  projectVars,
+  loopContext,
   onChangeValue,
   onToggleAdvanced,
   onChangeSegments,
@@ -181,7 +225,12 @@ const SmartTextInput: React.FC<{
   const [activeTarget, setActiveTarget] = useState<{ id: string; field: 'text' | 'thenText' | 'elseText' } | null>(null);
   const [showPreview, setShowPreview] = useState(false);
   const [showTags, setShowTags] = useState(false);
+  const [showVars, setShowVars] = useState(false);
   const mainInputRef = useRef<HTMLInputElement | null>(null);
+  const activeLoopTokens = useMemo(
+    () => (loopContext ? getLoopTokensForContext(loopContext) : []),
+    [loopContext],
+  );
   const addText = () =>
     onChangeSegments?.([...segments, { id: `seg_${Date.now()}_${Math.random()}`, kind: 'text', text: '' }]);
   const addIfElse = () =>
@@ -203,6 +252,20 @@ const SmartTextInput: React.FC<{
     onChangeSegments?.(segments.map((s) => (s.id === id ? { ...s, ...patch } : s)));
   const removeSeg = (id: string) => onChangeSegments?.(segments.filter((s) => s.id !== id));
   const insertPlaceholder = (token: string) => {
+    if (!advanced) {
+      const el = mainInputRef.current;
+      const start = el?.selectionStart ?? value.length;
+      const end = el?.selectionEnd ?? value.length;
+      const next = value.slice(0, start) + token + value.slice(end);
+      onChangeValue(next);
+      requestAnimationFrame(() => {
+        if (mainInputRef.current) {
+          mainInputRef.current.focus();
+          mainInputRef.current.setSelectionRange(start + token.length, start + token.length);
+        }
+      });
+      return;
+    }
     if (activeTarget) {
       const targetSeg = segments.find((s) => s.id === activeTarget.id);
       if (targetSeg) {
@@ -285,6 +348,18 @@ const SmartTextInput: React.FC<{
             </button>
           </>
         )}
+        <button
+          type="button"
+          onClick={() => setShowVars((v) => !v)}
+          className={`inline-flex items-center h-6 px-1.5 text-[10px] rounded-[2px] border shrink-0 font-mono ${
+            showVars
+              ? 'bg-violet-500/15 border-violet-500/60 text-violet-400'
+              : 'bg-[var(--bg-card)] border-[var(--border-main)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]'
+          }`}
+          title="Insert variables, loop tokens, or placeholders"
+        >
+          &#123;&#125;
+        </button>
         {showAdvanced && (
           <button
             type="button"
@@ -306,6 +381,67 @@ const SmartTextInput: React.FC<{
           </button>
         )}
       </div>
+      {showVars && (
+        <div className="p-1.5 bg-[var(--bg-nested)] border border-[var(--border-subtle)] rounded-[2px] space-y-1.5">
+          {activeLoopTokens.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1">
+              <span className="text-[9.5px] uppercase tracking-wide font-semibold text-amber-400 mr-0.5">Loop:</span>
+              {activeLoopTokens.map((lt) => (
+                <button
+                  key={lt.token}
+                  type="button"
+                  onClick={() => insertPlaceholder(lt.token)}
+                  className="h-5 px-1.5 text-[9.5px] font-mono rounded-[2px] border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300"
+                  title={`${lt.token} — ${lt.meaning}`}
+                >
+                  {lt.token}
+                </button>
+              ))}
+            </div>
+          )}
+          {projectVars && (projectVars.numVars.length > 0 || projectVars.strVars.length > 0) && (
+            <div className="flex flex-wrap items-center gap-1">
+              <span className="text-[9.5px] uppercase tracking-wide text-[var(--text-muted)] mr-0.5">Vars:</span>
+              {projectVars.numVars.map((vn) => (
+                <button
+                  key={`nv_${vn}`}
+                  type="button"
+                  onClick={() => insertPlaceholder(`[var:${vn}]`)}
+                  className="h-5 px-1.5 text-[9.5px] font-mono rounded-[2px] border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400"
+                  title={`Insert number variable [var:${vn}] (also supports [${vn}])`}
+                >
+                  [var:{vn}]
+                </button>
+              ))}
+              {projectVars.strVars.map((vs) => (
+                <button
+                  key={`sv_${vs}`}
+                  type="button"
+                  onClick={() => insertPlaceholder(`[str:${vs}]`)}
+                  className="h-5 px-1.5 text-[9.5px] font-mono rounded-[2px] border border-violet-500/40 bg-violet-500/10 hover:bg-violet-500/20 text-violet-300"
+                  title={`Insert text variable [str:${vs}] (also supports [${vs}])`}
+                >
+                  [str:{vs}]
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="flex flex-wrap items-center gap-1">
+            <span className="text-[9.5px] uppercase tracking-wide text-[var(--text-muted)] mr-0.5">Built-in:</span>
+            {DYNAMIC_PLACEHOLDERS.map((tok) => (
+              <button
+                key={tok}
+                type="button"
+                onClick={() => insertPlaceholder(tok)}
+                className="h-5 px-1.5 text-[9.5px] font-mono rounded-[2px] border border-[var(--border-main)] bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] hover:border-sky-500/60 text-[#0284c7]"
+                title={`Insert ${tok}`}
+              >
+                {tok}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
       {richText && showTags && (
         <div className="flex flex-wrap gap-1 p-1.5 bg-[var(--bg-nested)] border border-[var(--border-subtle)] rounded-[2px]">
           {RICH_TEXT_PRESETS.map((p) => (
@@ -671,6 +807,8 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
     diagnosticsByBlock,
     dragPayload,
     loadoutTemplates = [],
+    projectVars,
+    loopContext,
     onSelect,
     onUpdateValues,
     onUpdateSegments,
@@ -730,7 +868,7 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
 
   const isContainer =
     def.isHat ||
-    ['ctlIf', 'ctlIfElseChain', 'ctlIfRole', 'ctlIfFlag', 'ctlIfItemHeld', 'ctlIfEffectActive', 'ctlRandomChance', 'ctlForEach', 'ctlLoop', 'ctlWait'].includes(node.type);
+    ['ctlIf', 'ctlIfElseChain', 'ctlIfRole', 'ctlIfFlag', 'ctlIfItemHeld', 'ctlIfEffectActive', 'ctlRandomChance', 'ctlRandomSplit', 'ctlForEach', 'ctlLoop', 'ctlWait'].includes(node.type);
 
   const showElse =
     Boolean(v.useElse) &&
@@ -757,12 +895,31 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
             {ROUND_EVENTS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
           </select>
         );
-      case 'evFacilityEvent':
+      case 'evFacilityEvent': {
+        const ev = String(v.event || 'warheadStarted');
+        const isWaveEv = ev === 'waveRespawning' || ev === 'waveRespawned';
         return (
-          <select value={String(v.event || 'warheadStarted')} onChange={(e) => set({ event: e.target.value })} className={selectCls}>
-            {FACILITY_EVENTS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
-          </select>
+          <div className="w-full flex flex-wrap items-center gap-1.5">
+            <select value={ev} onChange={(e) => set({ event: e.target.value })} className={selectCls}>
+              {FACILITY_EVENTS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
+            </select>
+            {isWaveEv && (
+              <>
+                <span className={labelCls}>when</span>
+                <select value={String(v.waveFilter || 'any')} onChange={(e) => set({ waveFilter: e.target.value })} className={selectCls}>
+                  {WAVE_FILTERS.map((w) => <option key={w.id} value={w.id}>{w.label}</option>)}
+                </select>
+              </>
+            )}
+            {ev === 'waveRespawning' && (
+              <label className="inline-flex items-center gap-1 text-[11px] text-[var(--text-main)] cursor-pointer ml-1">
+                <input type="checkbox" checked={Boolean(v.cancelWave)} onChange={(e) => set({ cancelWave: e.target.checked })} />
+                Cancel normal wave (replace it)
+              </label>
+            )}
+          </div>
         );
+      }
       case 'evItemClass':
         return (
           <>
@@ -825,7 +982,13 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
             </span>
           </div>
         );
-      case 'evKeybind':
+      case 'evKeybind': {
+        const hasCustomOpt = Boolean(v.hint) || Boolean(v.allowSpectators) || v.preventInGui === false;
+        const optSummary = [
+          v.preventInGui !== false ? 'Block GUI' : 'Allow GUI',
+          v.allowSpectators ? 'Specs OK' : 'Alive only',
+          v.hint ? 'Has hint' : '',
+        ].filter(Boolean).join(' · ');
         return (
           <div className="w-full space-y-1.5">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -838,22 +1001,23 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
                 {KEYBIND_KEYS.map((k) => <option key={k.id} value={k.id}>{k.id === 'None' ? k.label : `KeyCode.${k.label}`}</option>)}
               </select>
             </div>
-            <div className="flex flex-wrap items-center gap-3 text-[11px] text-[var(--text-main)]">
-              <input type="text" value={String(v.hint || '')} onChange={(e) => set({ hint: e.target.value })} placeholder="Optional hint description" className={`${inputCls} w-44`} />
-              <label className="inline-flex items-center gap-1 cursor-pointer">
+            <DrawerSection label="Options" summary={optSummary} defaultOpen={hasCustomOpt}>
+              <input type="text" value={String(v.hint || '')} onChange={(e) => set({ hint: e.target.value })} placeholder="Optional hint description" className={`${inputCls} w-48`} />
+              <label className="inline-flex items-center gap-1 cursor-pointer text-[var(--text-main)]">
                 <input type="checkbox" checked={v.preventInGui !== false} onChange={(e) => set({ preventInGui: e.target.checked })} />
                 Block in GUI
               </label>
-              <label className="inline-flex items-center gap-1 cursor-pointer">
+              <label className="inline-flex items-center gap-1 cursor-pointer text-[var(--text-main)]">
                 <input type="checkbox" checked={Boolean(v.allowSpectators)} onChange={(e) => set({ allowSpectators: e.target.checked })} />
                 Allow spectators
               </label>
-            </div>
+            </DrawerSection>
             <span className="block px-2 py-1 rounded-[2px] border border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-300">
               SCP:SL 15.0 caveat: The new game UI has the Server-Specific settings tab greyed out, so players cannot bind or change server keybindings in-game.
             </span>
           </div>
         );
+      }
       case 'evSpecialItem':
         return (
           <div className="w-full flex flex-wrap items-center gap-1.5">
@@ -874,6 +1038,7 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
         const allowRA = v.allowRemoteAdmin !== false;
         const allowCC = v.allowClientConsole !== false;
         const allowSC = v.allowServerConsole !== false;
+        const runInSummary = [allowRA ? 'RA' : '', allowCC ? 'Console' : '', allowSC ? 'Server' : ''].filter(Boolean).join(' · ') || 'None';
         return (
           <div className="w-full space-y-1.5">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -886,27 +1051,27 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
                 {COMMAND_PERMISSIONS.map((p) => <option key={p.id || 'none'} value={p.id}>{p.label}</option>)}
               </select>
             </div>
-            <div className="flex flex-wrap items-center gap-3 text-[11px] text-[var(--text-main)]">
-              <span className={labelCls}>run in:</span>
-              <label className="inline-flex items-center gap-1 cursor-pointer">
+            <DrawerSection label="Run in" summary={runInSummary} defaultOpen={!allowRA || !allowCC || !allowSC}>
+              <label className="inline-flex items-center gap-1 cursor-pointer text-[var(--text-main)]">
                 <input type="checkbox" checked={allowRA} onChange={(e) => set({ allowRemoteAdmin: e.target.checked })} />
                 Remote Admin
               </label>
-              <label className="inline-flex items-center gap-1 cursor-pointer">
+              <label className="inline-flex items-center gap-1 cursor-pointer text-[var(--text-main)]">
                 <input type="checkbox" checked={allowCC} onChange={(e) => set({ allowClientConsole: e.target.checked })} />
                 Player Console (.)
               </label>
-              <label className="inline-flex items-center gap-1 cursor-pointer">
+              <label className="inline-flex items-center gap-1 cursor-pointer text-[var(--text-main)]">
                 <input type="checkbox" checked={allowSC} onChange={(e) => set({ allowServerConsole: e.target.checked })} />
                 Server Console
               </label>
-            </div>
+            </DrawerSection>
           </div>
         );
       }
 
       // UI / DisplayKit
-      case 'actBroadcast':
+      case 'actBroadcast': {
+        const activeLoopTokens = loopContext ? getLoopTokensForContext(loopContext) : [];
         return (
           <div className="w-full space-y-1.5">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -922,15 +1087,34 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
             </div>
             <SmartTextInput
               value={String(v.message || '')}
-              placeholder="Message text..."
+              placeholder="Message text... (use {} to insert variables or placeholders)"
               segments={node.segments}
               advanced={Boolean(node.advancedText)}
+              projectVars={projectVars}
+              loopContext={loopContext}
               onChangeValue={(message) => set({ message })}
               onToggleAdvanced={(en) => onToggleAdvancedText?.(node.id, en)}
               onChangeSegments={(segs) => onUpdateSegments?.(node.id, segs)}
             />
+            {activeLoopTokens.length > 0 && !node.advancedText && (
+              <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                <span className="text-amber-400 font-semibold">Loop tokens:</span>
+                {activeLoopTokens.map((lt) => (
+                  <button
+                    key={lt.token}
+                    type="button"
+                    onClick={() => set({ message: `${String(v.message || '')}${lt.token}` })}
+                    className="h-4.5 px-1.5 font-mono rounded-[2px] border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300"
+                    title={lt.meaning}
+                  >
+                    {lt.token} <span className="opacity-70 font-sans">({lt.meaning})</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         );
+      }
       case 'actDisplayKit': {
         const action = String(v.action || 'show');
         const elCount = (node.displayElements || []).filter((e) => e.enabled).length;
@@ -1059,49 +1243,57 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
         const isKeycard = v.mode === 'keycard';
         const item = String(v.item || 'GunCOM18');
         const kind = getItemKind(item);
+        const glowOn = Boolean(v.glowEnabled);
+        const glowSummary = glowOn
+          ? `${String(v.glowColor || '#38bdf8')} · ${Number(v.glowIntensity ?? 3)}px · ${v.glowMode === 'interval' ? `every ${Number(v.glowRefreshRate ?? 3)}s` : 'event-based'}`
+          : 'Off';
         return (
-          <>
-            <select value={String(v.mode || 'item')} onChange={(e) => set({ mode: e.target.value })} className={selectCls}>
-              <option value="item">Item ID</option>
-              <option value="keycard">Custom Keycard</option>
-            </select>
-            <input type="text" value={String(v.customId || '')} onChange={(e) => set({ customId: e.target.value })} placeholder="custom_id" className={`${inputCls} w-28 font-mono`} />
-            {isKeycard ? (
-              <select value={String(v.baseItem || 'KeycardCustomSite02')} onChange={(e) => set({ baseItem: e.target.value })} className={selectCls}>
-                {CUSTOM_KEYCARD_BASES.map((b) => <option key={b.id} value={b.id}>{b.label}</option>)}
+          <div className="w-full space-y-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <select value={String(v.mode || 'item')} onChange={(e) => set({ mode: e.target.value })} className={selectCls}>
+                <option value="item">Item ID</option>
+                <option value="keycard">Custom Keycard</option>
               </select>
-            ) : (
-              <GroupedItemSelect value={item} onChange={(next) => set({ item: next, ...sanitizeWeaponAttachmentPatch(next, v) })} />
-            )}
-            <span className={labelCls}>to</span>
-            {renderTargetSelect('eventPlayer')}
-            <label className="inline-flex items-center gap-1 text-[11px] text-[var(--text-main)]">
-              <input type="checkbox" checked={Boolean(v.glowEnabled)} onChange={(e) => set({ glowEnabled: e.target.checked })} />
-              Glow
-            </label>
-            {v.glowEnabled && (
-              <>
-                <input type="color" value={String(v.glowColor || '#38bdf8')} onChange={(e) => set({ glowColor: e.target.value })} className="w-6 h-5 bg-transparent border border-[#333] cursor-pointer" aria-label="Glow color" />
-                <span className={labelCls}>Thickness</span>
-                <input type="number" step="0.5" min={0.5} max={10} value={Number(v.glowIntensity ?? 3)} onChange={(e) => set({ glowIntensity: Number(e.target.value) })} className={`${inputCls} w-12`} title="Outline thickness" />
-                <select value={String(v.glowMode || 'event')} onChange={(e) => set({ glowMode: e.target.value })} className={selectCls} title="Outline sync strategy">
-                  <option value="event">Event-based (no loop)</option>
-                  <option value="interval">Periodic refresh</option>
+              <input type="text" value={String(v.customId || '')} onChange={(e) => set({ customId: e.target.value })} placeholder="custom_id" className={`${inputCls} w-28 font-mono`} />
+              {isKeycard ? (
+                <select value={String(v.baseItem || 'KeycardCustomSite02')} onChange={(e) => set({ baseItem: e.target.value })} className={selectCls}>
+                  {CUSTOM_KEYCARD_BASES.map((b) => <option key={b.id} value={b.id}>{b.label}</option>)}
                 </select>
-                {v.glowMode === 'interval' && (
-                  <>
-                    <span className={labelCls}>Every</span>
-                    <input type="number" step="0.5" min={0.5} max={30} value={Number(v.glowRefreshRate ?? 3)} onChange={(e) => set({ glowRefreshRate: Number(e.target.value) })} className={`${inputCls} w-12`} title="Refresh interval in seconds" />
-                    <span className={labelCls}>s</span>
-                  </>
-                )}
-                <span className="w-full text-[10px] text-[#0284c7]">
-                  {v.glowMode === 'interval'
-                    ? 'Event-driven + periodic re-sync at your chosen interval while glowing pickups are on the ground.'
-                    : 'Zero idle loop: syncs on PickupCreated, DroppedItem, and PlayerEvents.Joined.'}
-                </span>
-              </>
-            )}
+              ) : (
+                <GroupedItemSelect value={item} onChange={(next) => set({ item: next, ...sanitizeWeaponAttachmentPatch(next, v) })} />
+              )}
+              <span className={labelCls}>to</span>
+              {renderTargetSelect('eventPlayer')}
+            </div>
+            <DrawerSection label="Glow Outline" summary={glowSummary} defaultOpen={glowOn}>
+              <label className="inline-flex items-center gap-1 text-[var(--text-main)] cursor-pointer">
+                <input type="checkbox" checked={glowOn} onChange={(e) => set({ glowEnabled: e.target.checked })} />
+                Enabled
+              </label>
+              {glowOn && (
+                <>
+                  <input type="color" value={String(v.glowColor || '#38bdf8')} onChange={(e) => set({ glowColor: e.target.value })} className="w-6 h-5 bg-transparent border border-[#333] cursor-pointer" aria-label="Glow color" />
+                  <span className={labelCls}>Thickness</span>
+                  <input type="number" step="0.5" min={0.5} max={10} value={Number(v.glowIntensity ?? 3)} onChange={(e) => set({ glowIntensity: Number(e.target.value) })} className={`${inputCls} w-12`} title="Outline thickness" />
+                  <select value={String(v.glowMode || 'event')} onChange={(e) => set({ glowMode: e.target.value })} className={selectCls} title="Outline sync strategy">
+                    <option value="event">Event-based (no loop)</option>
+                    <option value="interval">Periodic refresh</option>
+                  </select>
+                  {v.glowMode === 'interval' && (
+                    <>
+                      <span className={labelCls}>Every</span>
+                      <input type="number" step="0.5" min={0.5} max={30} value={Number(v.glowRefreshRate ?? 3)} onChange={(e) => set({ glowRefreshRate: Number(e.target.value) })} className={`${inputCls} w-12`} title="Refresh interval in seconds" />
+                      <span className={labelCls}>s</span>
+                    </>
+                  )}
+                  <span className="w-full text-[10px] text-[#0284c7]">
+                    {v.glowMode === 'interval'
+                      ? 'Applies only when changed + per-pickup refresh at your interval while on the ground.'
+                      : 'Applies once per pickup only when needed (no polling loop; coalesced sync on player join).'}
+                  </span>
+                </>
+              )}
+            </DrawerSection>
             {isKeycard ? (
               <KeycardFields v={v} set={set} />
             ) : kind === 'firearm' ? (
@@ -1123,109 +1315,125 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
                 </label>
               </div>
             ) : null}
-          </>
+          </div>
         );
       }
       case 'actSetItemGlow':
         return (
-          <>
-            <input type="text" value={String(v.customId || '')} onChange={(e) => set({ customId: e.target.value })} placeholder="custom_id" className={`${inputCls} w-28 font-mono`} />
-            <label className="inline-flex items-center gap-1 text-[11px] text-[var(--text-main)]">
-              <input type="checkbox" checked={Boolean(v.enabled)} onChange={(e) => set({ enabled: e.target.checked })} />
-              Enabled
-            </label>
-            <input type="color" value={String(v.glowColor || '#38bdf8')} onChange={(e) => set({ glowColor: e.target.value })} className="w-6 h-5 bg-transparent border border-[#333] cursor-pointer" />
-            <span className={labelCls}>Thickness</span>
-            <input type="number" step="0.5" min={0.5} max={10} value={Number(v.glowIntensity ?? 2.5)} onChange={(e) => set({ glowIntensity: Number(e.target.value) })} className={`${inputCls} w-12`} />
-            <select value={String(v.glowMode || 'event')} onChange={(e) => set({ glowMode: e.target.value })} className={selectCls} title="Outline sync strategy">
-              <option value="event">Event-based (no loop)</option>
-              <option value="interval">Periodic refresh</option>
-            </select>
-            {v.glowMode === 'interval' && (
-              <>
-                <span className={labelCls}>Every</span>
-                <input type="number" step="0.5" min={0.5} max={30} value={Number(v.glowRefreshRate ?? 3)} onChange={(e) => set({ glowRefreshRate: Number(e.target.value) })} className={`${inputCls} w-12`} title="Refresh interval in seconds" />
-                <span className={labelCls}>s</span>
-              </>
-            )}
-            <span className="w-full text-[10px] text-[#0284c7]">
-              {v.glowMode === 'interval'
-                ? 'Event-driven + periodic re-sync at your chosen interval while glowing pickups are on the ground.'
-                : 'Zero idle loop: syncs on PickupCreated, DroppedItem, and PlayerEvents.Joined.'}
-            </span>
-          </>
-        );
-
-      // Custom Roles
-      case 'actAssignCustomClass':
-        return (
           <div className="w-full space-y-1.5">
             <div className="flex flex-wrap items-center gap-1.5">
-              {renderTargetSelect('eventPlayer')}
-              <input type="text" value={String(v.classId || '')} onChange={(e) => set({ classId: e.target.value })} placeholder="role_id" className={`${inputCls} w-24 font-mono`} />
-              <input type="text" value={String(v.displayName || '')} onChange={(e) => set({ displayName: e.target.value })} placeholder="Display Name" className={`${inputCls} w-28`} />
-              <select value={String(v.role || 'FacilityGuard')} onChange={(e) => set({ role: e.target.value })} className={selectCls}>
-                {ROLES.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
-              </select>
+              <input type="text" value={String(v.customId || '')} onChange={(e) => set({ customId: e.target.value })} placeholder="custom_id" className={`${inputCls} w-28 font-mono`} />
               <label className="inline-flex items-center gap-1 text-[11px] text-[var(--text-main)]">
-                <input type="checkbox" checked={Boolean(v.dontRespawn)} onChange={(e) => set({ dontRespawn: e.target.checked })} />
-                Don&apos;t respawn
+                <input type="checkbox" checked={Boolean(v.enabled)} onChange={(e) => set({ enabled: e.target.checked })} />
+                Enabled
               </label>
+              <input type="color" value={String(v.glowColor || '#38bdf8')} onChange={(e) => set({ glowColor: e.target.value })} className="w-6 h-5 bg-transparent border border-[#333] cursor-pointer" aria-label="Glow color" />
+              <span className={labelCls}>Thickness</span>
+              <input type="number" step="0.5" min={0.5} max={10} value={Number(v.glowIntensity ?? 2.5)} onChange={(e) => set({ glowIntensity: Number(e.target.value) })} className={`${inputCls} w-12`} />
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className={labelCls}>Loadout</span>
-              <select value={String(v.invTemplate || 'o5Agent')} onChange={(e) => set({ invTemplate: e.target.value })} className={selectCls}>
-                <option value="none">Keep role default</option>
-                <option value="empty">Empty inventory</option>
-                {loadoutTemplates.map((tpl) => <option key={tpl.id} value={tpl.id}>{tpl.label}</option>)}
+              <span className={labelCls}>Sync</span>
+              <select value={String(v.glowMode || 'event')} onChange={(e) => set({ glowMode: e.target.value })} className={selectCls} title="Outline sync strategy">
+                <option value="event">Event-based (no loop)</option>
+                <option value="interval">Periodic refresh</option>
               </select>
-              <input type="text" value={String(v.customInfo || '')} onChange={(e) => set({ customInfo: e.target.value })} placeholder="CustomInfo tag" className={`${inputCls} w-32`} />
-              <label className="inline-flex items-center gap-1 text-[11px] text-[var(--text-main)]">
-                <input type="checkbox" checked={Boolean(v.clearInventory)} onChange={(e) => set({ clearInventory: e.target.checked })} />
-                Clear inv
-              </label>
-              <label className="inline-flex items-center gap-1 text-[11px] text-[var(--text-main)]">
-                <input type="checkbox" checked={Boolean(v.clearAmmo)} onChange={(e) => set({ clearAmmo: e.target.checked })} />
-                Clear ammo
-              </label>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-              <span className={labelCls}>Max HP</span>
-              <input type="number" min={0} max={5000} value={Number(v.maxHealth ?? 0)} onChange={(e) => set({ maxHealth: Number(e.target.value) || 0 })} className={`${inputCls} w-14`} title="0 = keep role default" />
-              <span className={labelCls}>AHP</span>
-              <input type="number" min={0} max={2000} value={Number(v.ahp ?? 0)} onChange={(e) => set({ ahp: Number(e.target.value) || 0 })} className={`${inputCls} w-12`} />
-              <span className={labelCls}>Hume</span>
-              <input type="number" min={0} max={2000} value={Number(v.hume ?? 0)} onChange={(e) => set({ hume: Number(e.target.value) || 0 })} className={`${inputCls} w-12`} />
-              <span className={labelCls}>Stamina %</span>
-              <input type="number" min={0} max={100} value={Number(v.stamina ?? 100)} onChange={(e) => set({ stamina: Number(e.target.value) })} className={`${inputCls} w-12`} />
-              <span className={labelCls}>Scale</span>
-              <input type="number" step="0.1" min={0.2} max={3} value={Number(v.scale ?? 1)} onChange={(e) => set({ scale: Number(e.target.value) || 1 })} className={`${inputCls} w-12`} />
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-main)]">
-              <span className={labelCls}>Effect</span>
-              <select value={String(v.effect || '')} onChange={(e) => set({ effect: e.target.value })} className={selectCls}>
-                <option value="">None</option>
-                {EFFECTS.map((ef) => <option key={ef} value={ef}>{ef}</option>)}
-              </select>
-              {Boolean(v.effect) && (
+              {v.glowMode === 'interval' && (
                 <>
-                  <span className={labelCls}>Int</span>
-                  <input type="number" min={1} max={255} value={Number(v.effectIntensity ?? 10)} onChange={(e) => set({ effectIntensity: Number(e.target.value) || 10 })} className={`${inputCls} w-11`} />
-                  <span className={labelCls}>Dur(s)</span>
-                  <input type="number" min={0} max={600} value={Number(v.effectDuration ?? 0)} onChange={(e) => set({ effectDuration: Number(e.target.value) || 0 })} className={`${inputCls} w-12`} title="0 = permanent until removed" />
+                  <span className={labelCls}>Every</span>
+                  <input type="number" step="0.5" min={0.5} max={30} value={Number(v.glowRefreshRate ?? 3)} onChange={(e) => set({ glowRefreshRate: Number(e.target.value) })} className={`${inputCls} w-12`} title="Refresh interval in seconds" />
+                  <span className={labelCls}>s</span>
                 </>
               )}
-              <label className="inline-flex items-center gap-1 ml-1">
-                <input type="checkbox" checked={v.clearOnDeath !== false} onChange={(e) => set({ clearOnDeath: e.target.checked })} />
-                Clear on death
-              </label>
-              <label className="inline-flex items-center gap-1">
-                <input type="checkbox" checked={v.clearOnRoleChange !== false} onChange={(e) => set({ clearOnRoleChange: e.target.checked })} />
-                Clear on role change
-              </label>
+              <span className="w-full text-[10px] text-[#0284c7]">
+                {v.glowMode === 'interval'
+                  ? 'Applies only when changed + per-pickup refresh at your interval while on the ground.'
+                  : 'Applies once per pickup only when needed (no polling loop; coalesced sync on player join).'}
+              </span>
             </div>
           </div>
         );
+
+      // Custom Roles
+      case 'actAssignCustomClass': {
+        const hasNonDefaultOpt =
+          Boolean(v.dontRespawn) ||
+          !v.clearInventory ||
+          !v.clearAmmo ||
+          v.clearOnDeath === false ||
+          v.clearOnRoleChange === false;
+        const optSummary = [
+          v.dontRespawn ? 'Keep pos/role' : '',
+          v.clearInventory ? 'Clear inv' : 'Keep inv',
+          v.clearAmmo ? 'Clear ammo' : 'Keep ammo',
+          v.clearOnDeath === false ? 'Stay on death' : 'Auto-clear death',
+          v.clearOnRoleChange === false ? 'Stay on role chg' : 'Auto-clear role chg',
+        ].filter(Boolean).join(' · ');
+        return (
+          <div className="w-full space-y-1.5 text-[11px]">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {renderTargetSelect('eventPlayer')}
+              <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                <span className={labelCls}>ID</span>
+                <input type="text" value={String(v.classId || '')} onChange={(e) => set({ classId: e.target.value })} placeholder="role_id" className={`${inputCls} w-32 font-mono`} />
+              </span>
+              <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                <span className={labelCls}>Name</span>
+                <input type="text" value={String(v.displayName || '')} onChange={(e) => set({ displayName: e.target.value })} placeholder="Display Name" className={`${inputCls} w-32`} />
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                <span className={labelCls}>Base</span>
+                <select value={String(v.role || 'FacilityGuard')} onChange={(e) => set({ role: e.target.value })} className={selectCls}>
+                  {ROLES.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
+                </select>
+              </span>
+              <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                <span className={labelCls}>Spawn</span>
+                <select value={String(v.spawnDest || 'keep')} onChange={(e) => set({ spawnDest: e.target.value })} className={selectCls}>
+                  <option value="keep">Keep role spawn</option>
+                  {TELEPORT_DESTINATIONS.filter((d) => d.id !== 'custom' && d.id !== 'eventPlayer').map((d) => (
+                    <option key={d.id} value={d.id}>{d.label}</option>
+                  ))}
+                </select>
+              </span>
+              <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                <span className={labelCls}>Loadout</span>
+                <select value={String(v.invTemplate || 'o5Agent')} onChange={(e) => set({ invTemplate: e.target.value })} className={selectCls}>
+                  <option value="none">Keep role default</option>
+                  <option value="empty">Empty inventory</option>
+                  {loadoutTemplates.map((tpl) => <option key={tpl.id} value={tpl.id}>{tpl.label}</option>)}
+                </select>
+              </span>
+            </div>
+            <DrawerSection label="Options" summary={optSummary} defaultOpen={hasNonDefaultOpt}>
+              <label className="inline-flex items-center gap-1 text-[var(--text-main)] whitespace-nowrap">
+                <input type="checkbox" checked={Boolean(v.dontRespawn)} onChange={(e) => set({ dontRespawn: e.target.checked })} />
+                Keep current pos/role
+              </label>
+              <label className="inline-flex items-center gap-1 text-[var(--text-main)] whitespace-nowrap">
+                <input type="checkbox" checked={Boolean(v.clearInventory)} onChange={(e) => set({ clearInventory: e.target.checked })} />
+                Clear inv
+              </label>
+              <label className="inline-flex items-center gap-1 text-[var(--text-main)] whitespace-nowrap">
+                <input type="checkbox" checked={Boolean(v.clearAmmo)} onChange={(e) => set({ clearAmmo: e.target.checked })} />
+                Clear ammo
+              </label>
+              <label className="inline-flex items-center gap-1 text-[var(--text-main)] whitespace-nowrap">
+                <input type="checkbox" checked={v.clearOnDeath !== false} onChange={(e) => set({ clearOnDeath: e.target.checked })} />
+                Auto-clear on death
+              </label>
+              <label className="inline-flex items-center gap-1 text-[var(--text-main)] whitespace-nowrap">
+                <input type="checkbox" checked={v.clearOnRoleChange !== false} onChange={(e) => set({ clearOnRoleChange: e.target.checked })} />
+                Auto-clear on role change
+              </label>
+              <span className="w-full text-[10px] text-[var(--text-muted)]">
+                Tip: Use &ldquo;Set Tag / Badge&rdquo; for CustomInfo, &ldquo;Modify Stat&rdquo; for HP/AHP, and &ldquo;Set Player Scale&rdquo; for size.
+              </span>
+            </DrawerSection>
+          </div>
+        );
+      }
       case 'actClearCustomClass':
         return (
           <>
@@ -1249,25 +1457,31 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
           </>
         );
       case 'actModifyStat': {
-        const op = String(v.op || 'set');
-        const isHealHurt = op === 'heal' || op === 'hurt';
+        const rawOp = String(v.op || 'set');
+        const isLegacyHealHurt = rawOp === 'heal' || rawOp === 'hurt';
+        const op = rawOp === 'heal' ? 'add' : rawOp === 'hurt' ? 'remove' : rawOp;
+        const stat = isLegacyHealHurt ? 'health' : String(v.stat || 'health');
+        const needsReason = stat === 'health' && op === 'remove';
         return (
-          <>
-            <select value={op} onChange={(e) => set({ op: e.target.value })} className={selectCls}>
-              {STAT_OPS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
-            </select>
-            {!isHealHurt && (
-              <select value={String(v.stat || 'health')} onChange={(e) => set({ stat: e.target.value })} className={selectCls}>
+          <div className="w-full space-y-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <select value={op} onChange={(e) => set({ op: e.target.value, stat })} className={selectCls}>
+                {STAT_OPS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
+              </select>
+              <select value={stat} onChange={(e) => set({ stat: e.target.value, op })} className={selectCls}>
                 {STAT_TYPES.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
               </select>
+              <input type="number" step="any" value={Number(v.amount ?? 100)} onChange={(e) => set({ amount: Number(e.target.value) })} className={`${inputCls} w-16`} />
+              <span className={labelCls}>for</span>
+              {renderTargetSelect('eventPlayer')}
+            </div>
+            {needsReason && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className={labelCls}>Reason</span>
+                <input type="text" value={String(v.reason || '')} onChange={(e) => set({ reason: e.target.value })} placeholder="Damage reason (optional)" className={`${inputCls} flex-1 min-w-[160px]`} />
+              </div>
             )}
-            <input type="number" step="any" value={Number(v.amount ?? 100)} onChange={(e) => set({ amount: Number(e.target.value) })} className={`${inputCls} w-16`} />
-            {op === 'hurt' && (
-              <input type="text" value={String(v.reason || '')} onChange={(e) => set({ reason: e.target.value })} placeholder="reason" className={`${inputCls} w-32`} />
-            )}
-            <span className={labelCls}>for</span>
-            {renderTargetSelect('eventPlayer')}
-          </>
+          </div>
         );
       }
       case 'actKill':
@@ -1280,28 +1494,31 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
       case 'actModifyEffect': {
         const action = String(v.action || 'add');
         return (
-          <>
-            <select value={action} onChange={(e) => set({ action: e.target.value })} className={selectCls}>
-              <option value="add">Add</option>
-              <option value="remove">Remove</option>
-              <option value="clear">Clear All</option>
-            </select>
-            {action !== 'clear' && (
-              <select value={String(v.effect || 'MovementBoost')} onChange={(e) => set({ effect: e.target.value })} className={selectCls}>
-                {EFFECTS.map((ef) => <option key={ef} value={ef}>{ef}</option>)}
+          <div className="w-full space-y-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <select value={action} onChange={(e) => set({ action: e.target.value })} className={selectCls}>
+                <option value="add">Add</option>
+                <option value="remove">Remove</option>
+                <option value="clear">Clear All</option>
               </select>
-            )}
+              {action !== 'clear' && (
+                <select value={String(v.effect || 'MovementBoost')} onChange={(e) => set({ effect: e.target.value })} className={selectCls}>
+                  {EFFECTS.map((ef) => <option key={ef} value={ef}>{ef}</option>)}
+                </select>
+              )}
+              <span className={labelCls}>for</span>
+              {renderTargetSelect('eventPlayer')}
+            </div>
             {action === 'add' && (
-              <>
-                <span className={labelCls}>int</span>
-                <input type="number" min={0} max={255} value={Number(v.intensity ?? 20)} onChange={(e) => set({ intensity: Number(e.target.value) })} className={`${inputCls} w-12`} />
-                <span className={labelCls}>for</span>
-                <input type="number" step="0.5" min={0.1} value={Number(v.duration ?? 10)} onChange={(e) => set({ duration: Number(e.target.value) })} className={`${inputCls} w-12`} />
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className={labelCls}>Intensity</span>
+                <input type="number" min={0} max={255} value={Number(v.intensity ?? 20)} onChange={(e) => set({ intensity: Number(e.target.value) })} className={`${inputCls} w-14`} />
+                <span className={labelCls}>Duration</span>
+                <input type="number" step="0.5" min={0.1} value={Number(v.duration ?? 10)} onChange={(e) => set({ duration: Number(e.target.value) })} className={`${inputCls} w-14`} />
                 <span className={labelCls}>s</span>
-              </>
+              </div>
             )}
-            {renderTargetSelect('eventPlayer')}
-          </>
+          </div>
         );
       }
       case 'actPlayerFlag':
@@ -1320,20 +1537,25 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
         );
       case 'actTeleport':
         return (
-          <>
-            {renderTargetSelect('eventPlayer')}
-            <span className={labelCls}>to</span>
-            <select value={String(v.dest || 'Tower')} onChange={(e) => set({ dest: e.target.value })} className={selectCls}>
-              {TELEPORT_DESTINATIONS.map((d) => <option key={d.id} value={d.id}>{d.label}</option>)}
-            </select>
+          <div className="w-full space-y-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {renderTargetSelect('eventPlayer')}
+              <span className={labelCls}>to</span>
+              <select value={String(v.dest || 'Tower')} onChange={(e) => set({ dest: e.target.value })} className={selectCls}>
+                {TELEPORT_DESTINATIONS.map((d) => <option key={d.id} value={d.id}>{d.label}</option>)}
+              </select>
+            </div>
             {v.dest === 'Coords' && (
-              <>
-                <input type="number" value={Number(v.x ?? 0)} onChange={(e) => set({ x: Number(e.target.value) })} className={`${inputCls} w-14`} placeholder="X" />
-                <input type="number" value={Number(v.y ?? 1000)} onChange={(e) => set({ y: Number(e.target.value) })} className={`${inputCls} w-14`} placeholder="Y" />
-                <input type="number" value={Number(v.z ?? 0)} onChange={(e) => set({ z: Number(e.target.value) })} className={`${inputCls} w-14`} placeholder="Z" />
-              </>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className={labelCls}>X</span>
+                <input type="number" value={Number(v.x ?? 0)} onChange={(e) => set({ x: Number(e.target.value) })} className={`${inputCls} w-16`} placeholder="X" />
+                <span className={labelCls}>Y</span>
+                <input type="number" value={Number(v.y ?? 1000)} onChange={(e) => set({ y: Number(e.target.value) })} className={`${inputCls} w-16`} placeholder="Y" />
+                <span className={labelCls}>Z</span>
+                <input type="number" value={Number(v.z ?? 0)} onChange={(e) => set({ z: Number(e.target.value) })} className={`${inputCls} w-16`} placeholder="Z" />
+              </div>
             )}
-          </>
+          </div>
         );
       case 'actSetScale':
         return (
@@ -1365,6 +1587,8 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
               placeholder={v.field === 'RankColor' ? 'Badge color (e.g. gold, cyan, red)...' : 'Tag / badge text...'}
               segments={node.segments}
               advanced={Boolean(node.advancedText)}
+              projectVars={projectVars}
+              loopContext={loopContext}
               onChangeValue={(text) => set({ text })}
               onToggleAdvanced={(en) => onToggleAdvancedText?.(node.id, en)}
               onChangeSegments={(segs) => onUpdateSegments?.(node.id, segs)}
@@ -1396,17 +1620,21 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
           );
         };
         return (
-          <div className="flex flex-wrap items-center gap-1.5 w-full">
-            {renderTargetPicker('attackerScope', 'attackerValue')}
-            <select value={String(v.mode || 'deny')} onChange={(e) => set({ mode: e.target.value })} className={selectCls}>
-              {FF_MODES.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
-            </select>
-            {v.mode === 'multiplier' && (
-              <input type="number" step="0.1" min={0} max={10} value={Number(v.damageMult ?? 0.5)} onChange={(e) => set({ damageMult: Number(e.target.value) })} className={`${inputCls} w-14`} />
-            )}
-            <span className={labelCls}>shoot</span>
-            {renderTargetPicker('victimScope', 'victimValue')}
-            <span className="w-full text-[10px] text-[var(--text-muted)]">
+          <div className="w-full space-y-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {renderTargetPicker('attackerScope', 'attackerValue')}
+              <select value={String(v.mode || 'deny')} onChange={(e) => set({ mode: e.target.value })} className={selectCls}>
+                {FF_MODES.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+              </select>
+              {v.mode === 'multiplier' && (
+                <input type="number" step="0.1" min={0} max={10} value={Number(v.damageMult ?? 0.5)} onChange={(e) => set({ damageMult: Number(e.target.value) })} className={`${inputCls} w-14`} />
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className={labelCls}>→ shoot</span>
+              {renderTargetPicker('victimScope', 'victimValue')}
+            </div>
+            <span className="block text-[10px] text-[var(--text-muted)]">
               Custom role rules match by role_id regardless of base role (including Tutorial).
             </span>
           </div>
@@ -1446,31 +1674,32 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
         );
       case 'actSpawnDummy':
         return (
-          <div className="flex flex-wrap items-center gap-1.5 w-full">
-            <span className={labelCls}>name</span>
-            <input type="text" value={String(v.dummyName || 'Dummy')} onChange={(e) => set({ dummyName: e.target.value })} placeholder="Dummy" className={`${inputCls} w-24`} />
-            <span className={labelCls}>role</span>
-            <select value={String(v.role || 'ClassD')} onChange={(e) => set({ role: e.target.value })} className={selectCls}>
-              {ROLES.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
-            </select>
-            <span className={labelCls}>×</span>
-            <input type="number" min={1} max={10} value={Number(v.count ?? 1)} onChange={(e) => set({ count: Math.max(1, Math.min(10, Number(e.target.value) || 1)) })} className={`${inputCls} w-12`} title="Count" />
-            <span className={labelCls}>at</span>
-            <select value={String(v.dest || 'eventPlayer')} onChange={(e) => set({ dest: e.target.value })} className={selectCls}>
-              <option value="eventPlayer">Event Player</option>
-              {TELEPORT_DESTINATIONS.map((d) => <option key={d.id} value={d.id}>{d.label}</option>)}
-            </select>
+          <div className="w-full space-y-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className={labelCls}>name</span>
+              <input type="text" value={String(v.dummyName || 'Dummy')} onChange={(e) => set({ dummyName: e.target.value })} placeholder="Dummy" className={`${inputCls} w-28`} />
+              <span className={labelCls}>role</span>
+              <select value={String(v.role || 'ClassD')} onChange={(e) => set({ role: e.target.value })} className={selectCls}>
+                {ROLES.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
+              </select>
+              <span className={labelCls}>×</span>
+              <input type="number" min={1} max={10} value={Number(v.count ?? 1)} onChange={(e) => set({ count: Math.max(1, Math.min(10, Number(e.target.value) || 1)) })} className={`${inputCls} w-12`} title="Count" />
+              <span className={labelCls}>at</span>
+              <select value={String(v.dest || 'eventPlayer')} onChange={(e) => set({ dest: e.target.value })} className={selectCls}>
+                <option value="eventPlayer">Event Player</option>
+                {TELEPORT_DESTINATIONS.map((d) => <option key={d.id} value={d.id}>{d.label}</option>)}
+              </select>
+            </div>
             {v.dest === 'Coords' && (
-              <>
-                <input type="number" value={Number(v.x ?? 0)} onChange={(e) => set({ x: Number(e.target.value) })} className={`${inputCls} w-14`} placeholder="X" />
-                <input type="number" value={Number(v.y ?? 1000)} onChange={(e) => set({ y: Number(e.target.value) })} className={`${inputCls} w-14`} placeholder="Y" />
-                <input type="number" value={Number(v.z ?? 0)} onChange={(e) => set({ z: Number(e.target.value) })} className={`${inputCls} w-14`} placeholder="Z" />
-              </>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className={labelCls}>X</span>
+                <input type="number" value={Number(v.x ?? 0)} onChange={(e) => set({ x: Number(e.target.value) })} className={`${inputCls} w-16`} placeholder="X" />
+                <span className={labelCls}>Y</span>
+                <input type="number" value={Number(v.y ?? 1000)} onChange={(e) => set({ y: Number(e.target.value) })} className={`${inputCls} w-16`} placeholder="Y" />
+                <span className={labelCls}>Z</span>
+                <input type="number" value={Number(v.z ?? 0)} onChange={(e) => set({ z: Number(e.target.value) })} className={`${inputCls} w-16`} placeholder="Z" />
+              </div>
             )}
-            <span className={labelCls}>info</span>
-            <input type="text" value={String(v.customInfo || '')} onChange={(e) => set({ customInfo: e.target.value })} placeholder="CustomInfo" className={`${inputCls} w-24`} />
-            <span className={labelCls}>scale</span>
-            <input type="number" step="0.1" min={0.2} max={5} value={Number(v.scale ?? 1)} onChange={(e) => set({ scale: Number(e.target.value) || 1 })} className={`${inputCls} w-12`} />
           </div>
         );
 
@@ -1556,71 +1785,131 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
           Math.abs(pitchVal - 1) > 0.01 ? `pitch_${Number(pitchVal.toFixed(2))}` : '',
           String(v.message || ''),
         ].filter(Boolean).join(' ');
+        const rawCassieMsg = String(v.message || '');
+        const cassieCheck = !node.advancedText ? checkCassieMessage(rawCassieMsg) : null;
         return (
           <div className="w-full space-y-1.5">
             <SmartTextInput
-              value={String(v.message || '')}
+              value={rawCassieMsg}
               placeholder="CASSIE announcement..."
               segments={node.segments}
               advanced={Boolean(node.advancedText)}
               richText={false}
+              projectVars={projectVars}
+              loopContext={loopContext}
               onChangeValue={(message) => set({ message })}
               onToggleAdvanced={(en) => onToggleAdvancedText?.(node.id, en)}
               onChangeSegments={(segs) => onUpdateSegments?.(node.id, segs)}
             />
-            <div className="flex flex-wrap items-center gap-1">
-              <span className="text-[9.5px] uppercase text-[var(--text-muted)] mr-0.5">Tags:</span>
-              {[
-                { label: 'Pause (.)', tok: '.' },
-                { label: 'yield_1', tok: 'yield_1' },
-                { label: 'pitch_0.8', tok: 'pitch_0.8' },
-                { label: 'pitch_1.3', tok: 'pitch_1.3' },
-                { label: 'jam_050_2', tok: 'jam_050_2' },
-                { label: '.g1', tok: '.g1' },
-                { label: '.g3', tok: '.g3' },
-                { label: '.g6', tok: '.g6' },
-              ].map((t) => (
-                <button
-                  key={t.label}
-                  type="button"
-                  onClick={() => insertCassieTag(t.tok)}
-                  className="h-5 px-1.5 text-[9.5px] font-mono rounded-[2px] border border-[var(--border-main)] bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] text-[var(--text-main)]"
-                >
-                  {t.label}
-                </button>
-              ))}
-            </div>
-            <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-main)]">
-              <span className={labelCls}>Pitch</span>
-              <input type="number" step="0.1" min={0.1} max={3} value={pitchVal} onChange={(e) => set({ pitch: Number(e.target.value) || 1 })} className={`${inputCls} w-14`} />
-              <span className={labelCls}>Yield (s)</span>
-              <input type="number" step="0.25" min={0} max={30} value={yieldVal} onChange={(e) => set({ yieldSeconds: Number(e.target.value) || 0 })} className={`${inputCls} w-14`} title="Prepend yield_X pause before speech" />
-              <label className="inline-flex items-center gap-1">
-                <input type="checkbox" checked={Boolean(v.noisy)} onChange={(e) => set({ noisy: e.target.checked })} />
-                Noisy / Glitch
-              </label>
-              <span className={labelCls}>Subtitles</span>
-              <select value={subMode} onChange={(e) => set({ subtitleMode: e.target.value, subtitles: e.target.value !== 'off' })} className={selectCls}>
-                <option value="auto">Auto (stripped tags)</option>
-                <option value="custom">Custom text</option>
-                <option value="off">Off</option>
-              </select>
-            </div>
-            {subMode === 'custom' && (
-              <div className="space-y-1">
-                <span className="text-[10px] text-[var(--text-muted)]">Custom Subtitle (supports RichText &amp; placeholders)</span>
-                <SmartTextInput
-                  value={String(v.customSubtitle || '')}
-                  placeholder="Subtitle shown to players..."
-                  richText={true}
-                  showAdvanced={false}
-                  onChangeValue={(customSubtitle) => set({ customSubtitle })}
-                />
+            {cassieCheck && rawCassieMsg.trim() && (
+              <div
+                className={`p-1.5 rounded-[2px] border text-[10px] space-y-1 ${
+                  cassieCheck.unknownTokens.length > 0
+                    ? 'border-amber-500/45 bg-amber-500/10 text-amber-200'
+                    : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold">
+                    {cassieCheck.unknownTokens.length > 0
+                      ? `CASSIE word check: ${cassieCheck.unknownTokens.length} unknown word${cassieCheck.unknownTokens.length === 1 ? '' : 's'} (${cassieCheck.validCount}/${cassieCheck.totalSpeakable} valid)`
+                      : `CASSIE word check: All ${cassieCheck.validCount} word${cassieCheck.validCount === 1 ? '' : 's'} recognized`}
+                  </span>
+                  <span className="text-[9.5px] opacity-75">Verify in-game: RA &quot;cassiewords&quot;</span>
+                </div>
+                {cassieCheck.unknownTokens.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {cassieCheck.unknownTokens.slice(0, 8).map((tok, ti) => (
+                      <div key={`${tok.raw}_${ti}`} className="inline-flex flex-wrap items-center gap-1 bg-black/25 px-1.5 py-0.5 rounded-[2px] border border-amber-500/35">
+                        <span className="font-mono text-amber-300">{tok.raw}</span>
+                        {(tok.suggestions || []).length > 0 && (
+                          <>
+                            <span className="opacity-65">→</span>
+                            {(tok.suggestions || []).map((sug) => (
+                              <button
+                                key={sug}
+                                type="button"
+                                onClick={() => set({ message: replaceCassieToken(rawCassieMsg, tok.raw, sug) })}
+                                className="px-1 py-0 text-[9.5px] font-mono rounded-[2px] bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-500/40 text-emerald-200"
+                                title={`Replace "${tok.raw}" with "${sug}"`}
+                              >
+                                {sug}
+                              </button>
+                            ))}
+                          </>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {cassieCheck.placeholderTokens.length > 0 && (
+                  <div className="text-[9.5px] opacity-80">
+                    Dynamic placeholders ({cassieCheck.placeholderTokens.map((t) => t.raw).join(', ')}) are resolved at runtime; non-dictionary values may be skipped by CASSIE.
+                  </div>
+                )}
               </div>
             )}
-            <div className="text-[10px] font-mono text-[var(--text-muted)] truncate" title={previewMsg}>
-              Sent: {previewMsg}
-            </div>
+            <DrawerSection
+              label="Voice & Subtitles"
+              summary={`pitch ${pitchVal} · yield ${yieldVal}s · ${v.noisy ? 'noisy' : 'clean'} · sub: ${subMode}`}
+              defaultOpen={Math.abs(pitchVal - 1) > 0.01 || yieldVal > 0.01 || subMode !== 'auto' || !v.noisy}
+            >
+              <div className="w-full flex flex-wrap items-center gap-1">
+                <span className="text-[9.5px] uppercase text-[var(--text-muted)] mr-0.5">Tags:</span>
+                {[
+                  { label: 'Pause (.)', tok: '.' },
+                  { label: 'yield_1', tok: 'yield_1' },
+                  { label: 'pitch_0.8', tok: 'pitch_0.8' },
+                  { label: 'pitch_1.3', tok: 'pitch_1.3' },
+                  { label: 'jam_050_2', tok: 'jam_050_2' },
+                  { label: '.g1', tok: '.g1' },
+                  { label: '.g3', tok: '.g3' },
+                  { label: '.g6', tok: '.g6' },
+                ].map((t) => (
+                  <button
+                    key={t.label}
+                    type="button"
+                    onClick={() => insertCassieTag(t.tok)}
+                    className="h-5 px-1.5 text-[9.5px] font-mono rounded-[2px] border border-[var(--border-main)] bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] text-[var(--text-main)]"
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+              <div className="w-full flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-main)]">
+                <span className={labelCls}>Pitch</span>
+                <input type="number" step="0.1" min={0.1} max={3} value={pitchVal} onChange={(e) => set({ pitch: Number(e.target.value) || 1 })} className={`${inputCls} w-14`} />
+                <span className={labelCls}>Yield (s)</span>
+                <input type="number" step="0.25" min={0} max={30} value={yieldVal} onChange={(e) => set({ yieldSeconds: Number(e.target.value) || 0 })} className={`${inputCls} w-14`} title="Prepend yield_X pause before speech" />
+                <label className="inline-flex items-center gap-1">
+                  <input type="checkbox" checked={Boolean(v.noisy)} onChange={(e) => set({ noisy: e.target.checked })} />
+                  Noisy / Glitch
+                </label>
+                <span className={labelCls}>Subtitles</span>
+                <select value={subMode} onChange={(e) => set({ subtitleMode: e.target.value, subtitles: e.target.value !== 'off' })} className={selectCls}>
+                  <option value="auto">Auto (stripped tags)</option>
+                  <option value="custom">Custom text</option>
+                  <option value="off">Off</option>
+                </select>
+              </div>
+              {subMode === 'custom' && (
+                <div className="w-full space-y-1">
+                  <span className="text-[10px] text-[var(--text-muted)]">Custom Subtitle (supports RichText &amp; placeholders)</span>
+                  <SmartTextInput
+                    value={String(v.customSubtitle || '')}
+                    placeholder="Subtitle shown to players..."
+                    richText={true}
+                    showAdvanced={false}
+                    projectVars={projectVars}
+                    loopContext={loopContext}
+                    onChangeValue={(customSubtitle) => set({ customSubtitle })}
+                  />
+                </div>
+              )}
+              <div className="w-full text-[10px] font-mono text-[var(--text-muted)] truncate" title={previewMsg}>
+                Sent: {previewMsg}
+              </div>
+            </DrawerSection>
           </div>
         );
       }
@@ -1802,20 +2091,69 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
             <label className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)]"><input type="checkbox" checked={Boolean(v.useElse)} onChange={(e) => set({ useElse: e.target.checked })} /> Else</label>
           </>
         );
-      case 'ctlRandomChance':
+      case 'ctlRandomChance': {
+        const rawMin = Math.max(0, Math.min(100, Math.round(Number(v.minPct ?? 0))));
+        const rawMax = Math.max(0, Math.min(100, Math.round(Number(v.maxPct ?? 25))));
+        const lo = Math.min(rawMin, rawMax);
+        const hi = Math.max(rawMin, rawMax);
+        const pct = lo <= 0 && hi <= 0 ? 0 : Math.max(0, hi - Math.max(1, lo) + 1);
         return (
           <>
             <input type="number" min={0} max={100} value={Number(v.minPct ?? 0)} onChange={(e) => set({ minPct: Number(e.target.value) })} className={`${inputCls} w-12`} />
             <span className={labelCls}>% –</span>
             <input type="number" min={0} max={100} value={Number(v.maxPct ?? 25)} onChange={(e) => set({ maxPct: Number(e.target.value) })} className={`${inputCls} w-12`} />
             <span className={labelCls}>%</span>
+            <span className={`text-[10.5px] font-mono ${rawMin > rawMax ? 'text-amber-500' : 'text-[var(--text-muted)]'}`}>
+              ({pct}% odds{rawMin > rawMax ? ' · swapped' : ''})
+            </span>
             <label className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)]"><input type="checkbox" checked={Boolean(v.useElse)} onChange={(e) => set({ useElse: e.target.checked })} /> Else</label>
           </>
         );
+      }
+      case 'ctlRandomSplit': {
+        const total = 1 + (node.elseIfs?.length || 0);
+        const oddsStr = total === 1 ? '100%' : `${Number((100 / total).toFixed(1))}%`;
+        return (
+          <div className="flex flex-wrap items-center gap-1.5 w-full">
+            <span className="text-[10.5px] font-semibold uppercase text-[#447c74]">1/{total} ({oddsStr} each)</span>
+            <input
+              type="text"
+              value={String(v.firstLabel ?? 'Outcome 1')}
+              onChange={(e) => set({ firstLabel: e.target.value })}
+              placeholder="Outcome 1"
+              className={`${inputCls} w-32`}
+              aria-label="Outcome 1 label"
+            />
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onAddElseIf(node.id);
+              }}
+              className="ml-auto inline-flex items-center gap-1 px-2 py-0.5 border border-[var(--border-main)] hover:border-[var(--accent)] rounded-[2px] text-[10.5px] text-[var(--text-main)] bg-[var(--bg-panel)]"
+            >
+              <Plus className="w-3 h-3" /> Outcome
+            </button>
+          </div>
+        );
+      }
       case 'ctlForEach': {
         const src = String(v.source || 'playerEffects');
         const needsTarget = src === 'playerEffects' || src === 'playerItems';
         const isWorldSource = src === 'rooms' || src === 'doors' || src === 'pickups';
+        const isPlayerLoop = !needsTarget && !isWorldSource;
+        const tokens = getLoopTokensForContext({ kind: 'forEach', source: src });
+        const filterStr = String(v.filterText || '');
+        const limitNum = Number(v.limit ?? 0) || 0;
+        const orderStr = String(v.order || 'default');
+        const exclSelf = Boolean(v.excludeSelf);
+        const hasOpt = Boolean(filterStr) || limitNum > 0 || orderStr !== 'default' || exclSelf;
+        const optSummary = [
+          filterStr ? `filter: "${filterStr}"` : '',
+          limitNum > 0 ? `limit: ${limitNum}` : '',
+          orderStr !== 'default' ? orderStr : '',
+          exclSelf && !isWorldSource ? 'exclude self' : '',
+        ].filter(Boolean).join(' · ') || 'No filter · all · default order';
         return (
           <div className="w-full space-y-1.5">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -1830,49 +2168,94 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
                 <input type="text" value={String(v.customClassId || '')} onChange={(e) => set({ customClassId: e.target.value })} placeholder="role_id" className={`${inputCls} w-28 font-mono`} />
               )}
             </div>
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-main)]">
+            <div className="flex flex-wrap items-center gap-1 text-[10px]">
+              {tokens.map((t) => (
+                <span
+                  key={t.token}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[2px] border border-amber-500/35 bg-amber-500/10 text-amber-300"
+                  title={FOR_EACH_TOKEN_DOCS[src] || ''}
+                >
+                  <code className="font-mono font-semibold">{t.token}</code>
+                  <span className="text-[var(--text-muted)]">→ {t.meaning}</span>
+                </span>
+              ))}
+              <span className="text-[var(--text-muted)] ml-1">
+                {isPlayerLoop
+                  ? '· "Event Player" inside becomes each looped player'
+                  : '· Keeps outer Event Player inside'}
+              </span>
+            </div>
+            <DrawerSection label="Options" summary={optSummary} defaultOpen={hasOpt}>
               <span className={labelCls}>Filter</span>
-              <input type="text" value={String(v.filterText || '')} onChange={(e) => set({ filterText: e.target.value })} placeholder="contains..." className={`${inputCls} w-28`} />
+              <input type="text" value={filterStr} onChange={(e) => set({ filterText: e.target.value })} placeholder="contains..." className={`${inputCls} w-28`} />
               <span className={labelCls}>Limit</span>
-              <input type="number" min={0} max={500} value={Number(v.limit ?? 0)} onChange={(e) => set({ limit: Number(e.target.value) || 0 })} className={`${inputCls} w-12`} title="0 = no limit" />
+              <input type="number" min={0} max={500} value={limitNum} onChange={(e) => set({ limit: Number(e.target.value) || 0 })} className={`${inputCls} w-12`} title="0 = no limit" />
               <span className={labelCls}>Order</span>
-              <select value={String(v.order || 'default')} onChange={(e) => set({ order: e.target.value })} className={selectCls}>
+              <select value={orderStr} onChange={(e) => set({ order: e.target.value })} className={selectCls}>
                 <option value="default">Default</option>
                 <option value="reverse">Reverse</option>
                 <option value="random">Random</option>
               </select>
               {!isWorldSource && (
-                <label className="inline-flex items-center gap-1">
-                  <input type="checkbox" checked={Boolean(v.excludeSelf)} onChange={(e) => set({ excludeSelf: e.target.checked })} />
+                <label className="inline-flex items-center gap-1 text-[var(--text-main)]">
+                  <input type="checkbox" checked={exclSelf} onChange={(e) => set({ excludeSelf: e.target.checked })} />
                   Exclude self
                 </label>
               )}
-            </div>
-            <div className="text-[10px] font-mono text-[#0284c7]">
-              [loopIndex] = 1..N · {FOR_EACH_TOKEN_DOCS[src] || ''}
-            </div>
+            </DrawerSection>
           </div>
         );
       }
       case 'ctlLoop': {
         const countSource = String(v.countSource || 'literal');
+        const startNum = Number(v.start ?? 0) || 0;
+        const stepNum = Math.max(1, Number(v.step ?? 1) || 1);
+        const countNum = Math.max(1, Math.min(500, Number(v.count ?? 3) || 3));
+        const loopTokens = getLoopTokensForContext({
+          kind: 'loop',
+          varName: String(v.varName || 'i'),
+          start: startNum,
+          step: stepNum,
+          count: countNum,
+        });
+        const sampleSeq = countSource === 'literal'
+          ? Array.from({ length: Math.min(5, countNum) }, (_, k) => startNum + k * stepNum).join(', ') + (countNum > 5 ? ', …' : '')
+          : null;
         return (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <select value={countSource} onChange={(e) => set({ countSource: e.target.value })} className={selectCls}>
-              <option value="literal">Count</option>
-              <option value="variable">Variable</option>
-            </select>
-            {countSource === 'variable' ? (
-              <input type="text" value={String(v.countVar || 'count')} onChange={(e) => set({ countVar: e.target.value })} placeholder="var" className={`${inputCls} w-20 font-mono`} />
-            ) : (
-              <input type="number" min={1} max={500} value={Number(v.count ?? 3)} onChange={(e) => set({ count: Number(e.target.value) })} className={`${inputCls} w-14`} />
-            )}
-            <span className={labelCls}>times · start</span>
-            <input type="number" value={Number(v.start ?? 0)} onChange={(e) => set({ start: Number(e.target.value) || 0 })} className={`${inputCls} w-12`} />
-            <span className={labelCls}>step</span>
-            <input type="number" min={1} value={Number(v.step ?? 1)} onChange={(e) => set({ step: Number(e.target.value) || 1 })} className={`${inputCls} w-12`} />
-            <span className={labelCls}>var</span>
-            <input type="text" value={String(v.varName || 'i')} onChange={(e) => set({ varName: e.target.value })} className={`${inputCls} w-12 font-mono`} />
+          <div className="w-full space-y-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <select value={countSource} onChange={(e) => set({ countSource: e.target.value })} className={selectCls}>
+                <option value="literal">Count</option>
+                <option value="variable">Variable</option>
+              </select>
+              {countSource === 'variable' ? (
+                <input type="text" value={String(v.countVar || 'count')} onChange={(e) => set({ countVar: e.target.value })} placeholder="var" className={`${inputCls} w-20 font-mono`} />
+              ) : (
+                <input type="number" min={1} max={500} value={Number(v.count ?? 3)} onChange={(e) => set({ count: Number(e.target.value) })} className={`${inputCls} w-14`} />
+              )}
+              <span className={labelCls}>times · var</span>
+              <input type="text" value={String(v.varName || 'i')} onChange={(e) => set({ varName: e.target.value })} className={`${inputCls} w-12 font-mono`} />
+              {sampleSeq && (
+                <span className="text-[10px] text-[var(--text-muted)] font-mono ml-1">({sampleSeq})</span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1 text-[10px]">
+              {loopTokens.map((t) => (
+                <span
+                  key={t.token}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[2px] border border-amber-500/35 bg-amber-500/10 text-amber-300"
+                >
+                  <code className="font-mono font-semibold">{t.token}</code>
+                  <span className="text-[var(--text-muted)]">→ {t.meaning}</span>
+                </span>
+              ))}
+            </div>
+            <DrawerSection label="Range" summary={`start ${startNum} · step ${stepNum}`} defaultOpen={startNum !== 0 || stepNum !== 1}>
+              <span className={labelCls}>Start</span>
+              <input type="number" value={startNum} onChange={(e) => set({ start: Number(e.target.value) || 0 })} className={`${inputCls} w-14`} />
+              <span className={labelCls}>Step</span>
+              <input type="number" min={1} value={stepNum} onChange={(e) => set({ step: Number(e.target.value) || 1 })} className={`${inputCls} w-14`} />
+            </DrawerSection>
           </div>
         );
       }
@@ -1916,16 +2299,14 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
                   <input type="text" value={String(v.separator ?? '\\n')} onChange={(e) => set({ separator: e.target.value })} placeholder="\n" className={`${inputCls} w-16 font-mono`} title="Separator placed between existing text and appended text (use \n for newline)" />
                 </>
               )}
-              <label className="inline-flex items-center gap-1 text-[11px] text-[var(--text-main)]">
-                <input type="checkbox" checked={Boolean(v.cassieClean)} onChange={(e) => set({ cassieClean: e.target.checked })} />
-                CASSIE clean
-              </label>
             </div>
             <SmartTextInput
               value={String(v.value ?? '')}
               placeholder="Text value..."
               segments={node.segments}
               advanced={Boolean(node.advancedText)}
+              projectVars={projectVars}
+              loopContext={loopContext}
               onChangeValue={(value) => set({ value })}
               onToggleAdvanced={(en) => onToggleAdvancedText?.(node.id, en)}
               onChangeSegments={(segs) => onUpdateSegments?.(node.id, segs)}
@@ -1968,6 +2349,8 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
               placeholder="Console log message..."
               segments={node.segments}
               advanced={Boolean(node.advancedText)}
+              projectVars={projectVars}
+              loopContext={loopContext}
               onChangeValue={(message) => set({ message })}
               onToggleAdvanced={(en) => onToggleAdvancedText?.(node.id, en)}
               onChangeSegments={(segs) => onUpdateSegments?.(node.id, segs)}
@@ -1980,12 +2363,13 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
         return <input type="text" value={String(v.command || '')} onChange={(e) => set({ command: e.target.value })} placeholder="RA / console command" className={`${inputCls} flex-1 min-w-[200px] font-mono`} />;
       case 'actWebhook':
         return (
-          <div className="w-full space-y-1">
+          <div className="w-full space-y-1.5">
             <input type="text" value={String(v.url || '')} onChange={(e) => set({ url: e.target.value })} placeholder="https://discord.com/api/webhooks/..." className={`${inputCls} w-full font-mono`} />
-            <div className="flex flex-wrap gap-1.5">
-              <input type="text" value={String(v.title || '')} onChange={(e) => set({ title: e.target.value })} placeholder="Embed title" className={`${inputCls} w-36`} />
-              <input type="text" value={String(v.message || '')} onChange={(e) => set({ message: e.target.value })} placeholder="Message body" className={`${inputCls} flex-1 min-w-[160px]`} />
-              <input type="color" value={String(v.color || '#c27803')} onChange={(e) => set({ color: e.target.value })} className="w-6 h-6 bg-transparent border border-[#333] cursor-pointer" />
+            <div className="flex flex-wrap items-center gap-1.5">
+              <input type="text" value={String(v.title || '')} onChange={(e) => set({ title: e.target.value })} placeholder="Embed title" className={`${inputCls} w-32`} />
+              <input type="text" value={String(v.message || '')} onChange={(e) => set({ message: e.target.value })} placeholder="Message body" className={`${inputCls} flex-1 min-w-[140px]`} />
+              <input type="color" value={String(v.color || '#c27803')} onChange={(e) => set({ color: e.target.value })} className="w-6 h-6 bg-transparent border border-[#333] cursor-pointer" aria-label="Embed color" />
+              <input type="text" value={String(v.username || '')} onChange={(e) => set({ username: e.target.value })} placeholder="Username (opt)" className={`${inputCls} w-28`} />
             </div>
           </div>
         );
@@ -2010,6 +2394,8 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
               placeholder="<align=center><color=#f59e0b>[player]</color></align>"
               richText={true}
               showAdvanced={false}
+              projectVars={projectVars}
+              loopContext={loopContext}
               onChangeValue={(markup) => set({ markup })}
             />
           </div>
@@ -2019,49 +2405,65 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
     }
   };
 
-  const renderSlot = (slot: 'body' | 'else' | string, children: BlockNode[], label?: string) => (
-    <div
-      key={slot}
-      onDragOver={(e) => {
-        if (!dragPayload) return;
-        e.preventDefault();
-        e.stopPropagation();
-        setDropState(slot);
-      }}
-      onDragLeave={(e) => {
-        e.stopPropagation();
-        if (dropState === slot) setDropState('none');
-      }}
-      onDrop={(e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        setDropState('none');
-        onDropIntoSlot(node.id, slot);
-      }}
-      className={`pl-3 pr-2 py-2 space-y-1.5 border-t border-[var(--border-subtle)] ${
-        dropState === slot ? 'bg-[var(--accent)]/10 outline outline-1 outline-dashed outline-[var(--accent)]/70' : 'bg-[var(--bg-nested)]'
-      }`}
-    >
-      {label && <div className="text-[10.5px] font-semibold uppercase tracking-wide text-[#447c74]">{label}</div>}
-      {children.length === 0 ? (
-        <div className="h-7 border border-dashed border-[var(--border-main)] rounded-[2px] flex items-center justify-center text-[10.5px] text-[var(--text-muted)]">
-          Drop blocks here
-        </div>
-      ) : (
-        children.map((child, ci) => (
-          <BlockCard
-            {...props}
-            key={child.id}
-            node={child}
-            index={ci}
-            siblingCount={children.length}
-            isRoot={false}
-            isSelected={props.selectedId ? props.selectedId === child.id : false}
-          />
-        ))
-      )}
-    </div>
-  );
+  const renderSlot = (slot: 'body' | 'else' | string, children: BlockNode[], label?: string) => {
+    const childLoopContext: LoopContext | undefined =
+      slot === 'body' && node.type === 'ctlForEach'
+        ? { kind: 'forEach', source: String(v.source || 'playerEffects') }
+        : slot === 'body' && node.type === 'ctlLoop'
+          ? {
+              kind: 'loop',
+              varName: String(v.varName || 'i'),
+              start: Number(v.start ?? 0) || 0,
+              step: Math.max(1, Number(v.step ?? 1) || 1),
+              count: Number(v.count ?? 3) || 3,
+            }
+          : props.loopContext;
+    return (
+      <div
+        key={slot}
+        onDragOver={(e) => {
+          if (!dragPayload) return;
+          e.preventDefault();
+          e.stopPropagation();
+          setDropState(slot);
+        }}
+        onDragLeave={(e) => {
+          e.stopPropagation();
+          if (dropState === slot) setDropState('none');
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setDropState('none');
+          onDropIntoSlot(node.id, slot);
+        }}
+        className={`pl-3 pr-2 py-2 space-y-1.5 border-t border-[var(--border-subtle)] ${
+          dropState === slot ? 'bg-[var(--accent)]/10 outline outline-1 outline-dashed outline-[var(--accent)]/70' : 'bg-[var(--bg-nested)]'
+        }`}
+      >
+        {label && <div className="text-[10.5px] font-semibold uppercase tracking-wide text-[#447c74]">{label}</div>}
+        {children.length === 0 ? (
+          <div className="h-7 border border-dashed border-[var(--border-main)] rounded-[2px] flex items-center justify-center text-[10.5px] text-[var(--text-muted)]">
+            Drop blocks here
+          </div>
+        ) : (
+          children.map((child, ci) => (
+            <BlockCard
+              {...props}
+              key={child.id}
+              node={child}
+              index={ci}
+              siblingCount={children.length}
+              isRoot={false}
+              isSelected={props.selectedId ? props.selectedId === child.id : false}
+              projectVars={props.projectVars}
+              loopContext={childLoopContext}
+            />
+          ))
+        )}
+      </div>
+    );
+  };
 
   return (
     <div
@@ -2222,6 +2624,34 @@ export const BlockCard: React.FC<BlockCardProps> = (props) => {
                 {renderSlot(br.id, br.body)}
               </div>
             ))}
+          {node.type === 'ctlRandomSplit' && (() => {
+            const total = 1 + (node.elseIfs?.length || 0);
+            const oddsStr = total === 1 ? '100%' : `${Number((100 / total).toFixed(1))}%`;
+            return (node.elseIfs || []).map((br, bi) => (
+              <div key={br.id} className="border-t border-[var(--border-subtle)]">
+                <div className="px-2.5 py-1.5 flex flex-wrap items-center gap-1.5 bg-[var(--bg-panel)]">
+                  <span className="text-[10.5px] font-semibold uppercase text-[#447c74]">1/{total} ({oddsStr})</span>
+                  <input
+                    type="text"
+                    value={String(br.label ?? `Outcome ${bi + 2}`)}
+                    onChange={(e) => onUpdateElseIf(node.id, br.id, { label: e.target.value })}
+                    placeholder={`Outcome ${bi + 2}`}
+                    className={`${inputCls} w-32`}
+                    aria-label={`Outcome ${bi + 2} label`}
+                  />
+                  <button
+                    type="button"
+                    aria-label={`Remove Outcome ${bi + 2}`}
+                    onClick={() => onRemoveElseIf(node.id, br.id)}
+                    className="ml-auto text-[var(--text-muted)] hover:text-rose-500"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </div>
+                {renderSlot(br.id, br.body)}
+              </div>
+            ));
+          })()}
           {showElse && renderSlot('else', node.elseBody || [], 'Else')}
         </>
       )}

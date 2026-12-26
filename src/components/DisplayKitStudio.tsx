@@ -19,17 +19,21 @@ import type {
   DisplayKitJustify,
   DisplayKitTextAnchor,
 } from '../types/blocks';
+import { getLoopTokensForContext, type LoopContext } from '../utils/cassieWords';
 import {
   hasTmpOnlyTags,
   renderRichTextPreview,
   RICH_TEXT_PRESETS,
   wrapSelectionWithTag,
 } from '../utils/richText';
+import { resolveDisplayKitAbsEdges, type ProjectVarsInfo } from '../utils/state';
 
 interface DisplayKitStudioProps {
   canvasName: string;
   canvas: DisplayKitCanvasConfig;
   elements: DisplayKitElement[];
+  projectVars?: ProjectVarsInfo;
+  loopContext?: LoopContext;
   onSave: (canvas: DisplayKitCanvasConfig, elements: DisplayKitElement[]) => void;
   onClose: () => void;
 }
@@ -97,6 +101,8 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
   canvasName,
   canvas: initialCanvas,
   elements: initialElements,
+  projectVars,
+  loopContext,
   onSave,
   onClose,
 }) => {
@@ -118,6 +124,19 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
   const stageHostRef = useRef<HTMLDivElement | null>(null);
   const textAreaRef = useRef<HTMLTextAreaElement | null>(null);
   const [stageScale, setStageScale] = useState(640 / 1920);
+  const dragRef = useRef<{
+    id: string;
+    startClientX: number;
+    startClientY: number;
+    anchorX: 'left' | 'right';
+    anchorY: 'top' | 'bottom';
+    startXVal: number;
+    startYVal: number;
+  } | null>(null);
+  const loopTokens = useMemo(
+    () => (loopContext ? getLoopTokensForContext(loopContext) : []),
+    [loopContext],
+  );
 
   useEffect(() => {
     const el = stageHostRef.current;
@@ -141,6 +160,82 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
 
   const updateEl = (id: string, patch: Partial<DisplayKitElement>) => {
     setElements((prev) => prev.map((e) => (e.id === id ? { ...e, ...patch } : e)));
+  };
+
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => {
+      const drag = dragRef.current;
+      if (!drag) return;
+      const dx = Math.round((e.clientX - drag.startClientX) / (stageScale || 1));
+      const dy = Math.round((e.clientY - drag.startClientY) / (stageScale || 1));
+      const nextX = drag.anchorX === 'right' ? drag.startXVal - dx : drag.startXVal + dx;
+      const nextY = drag.anchorY === 'bottom' ? drag.startYVal - dy : drag.startYVal + dy;
+      const clampedX = Math.max(-400, Math.min(1920, nextX));
+      const clampedY = Math.max(-400, Math.min(1080, nextY));
+      const patch: Partial<DisplayKitElement> = {
+        posX: drag.anchorX,
+        posY: drag.anchorY,
+      };
+      if (drag.anchorX === 'right') {
+        patch.marginRight = clampedX;
+        patch.marginLeft = 0;
+      } else {
+        patch.marginLeft = clampedX;
+        patch.marginRight = 0;
+      }
+      if (drag.anchorY === 'bottom') {
+        patch.marginBottom = clampedY;
+        patch.marginTop = 0;
+      } else {
+        patch.marginTop = clampedY;
+        patch.marginBottom = 0;
+      }
+      setElements((prev) => prev.map((el) => (el.id === drag.id ? { ...el, ...patch } : el)));
+    };
+    const onUp = () => {
+      dragRef.current = null;
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+  }, [stageScale]);
+
+  const startDragAbs = (e: React.PointerEvent, el: DisplayKitElement) => {
+    if (el.positionMode !== 'absolute' || e.button !== 0) return;
+    e.stopPropagation();
+    setSelectedId(el.id);
+    const edges = resolveDisplayKitAbsEdges(el);
+    const anchorX: 'left' | 'right' = edges.anchorX === 'right' ? 'right' : 'left';
+    const anchorY: 'top' | 'bottom' = edges.anchorY === 'bottom' ? 'bottom' : 'top';
+    dragRef.current = {
+      id: el.id,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      anchorX,
+      anchorY,
+      startXVal: anchorX === 'right' ? (edges.right ?? 0) : (edges.left ?? 0),
+      startYVal: anchorY === 'bottom' ? (edges.bottom ?? 0) : (edges.top ?? 0),
+    };
+  };
+
+  const insertTokenAtCursor = (el: DisplayKitElement, token: string) => {
+    const ta = textAreaRef.current;
+    const cur = el.text || '';
+    const start = ta?.selectionStart ?? cur.length;
+    const end = ta?.selectionEnd ?? cur.length;
+    const next = cur.slice(0, start) + token + cur.slice(end);
+    updateEl(el.id, { text: next });
+    requestAnimationFrame(() => {
+      if (textAreaRef.current) {
+        textAreaRef.current.focus();
+        textAreaRef.current.setSelectionRange(start + token.length, start + token.length);
+      }
+    });
   };
 
   const resolveParentFrameId = () =>
@@ -207,10 +302,12 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
       const hpAnchor = SCP_SL_HUD_ANCHORS.find((a) => a.id === 'hpBar')!;
       const frame = createDisplayKitFrame('HP Bar Overlay');
       frame.positionMode = 'absolute';
+      frame.posX = 'left';
+      frame.posY = 'bottom';
       frame.marginTop = 0;
       frame.marginRight = 0;
-      frame.marginBottom = hpAnchor.bottom ?? 36;
-      frame.marginLeft = hpAnchor.left ?? 32;
+      frame.marginBottom = hpAnchor.bottom ?? 52;
+      frame.marginLeft = hpAnchor.left ?? 72;
       frame.width = hpAnchor.width;
       frame.height = hpAnchor.height;
       frame.padding = 4;
@@ -219,10 +316,12 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
       frame.borderColor = '#ef4444';
       frame.borderWidth = 1;
       frame.borderRadius = 4;
+      frame.alignItems = 'FlexStart';
+      frame.justifyContent = 'Center';
       const txt = createDisplayKitElement('[hp] / [maxHp] HP', frame.id);
       txt.name = 'HP Text';
       txt.font = 'RobotoBold';
-      txt.fontSize = 16;
+      txt.fontSize = 15;
       txt.color = '#ffffff';
       txt.align = 'MiddleLeft';
       txt.marginLeft = 6;
@@ -233,22 +332,26 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
       const slot = SCP_SL_HUD_ANCHORS.find((a) => a.id === 'aboveHp')!;
       const frame = createDisplayKitFrame('Above HP Status');
       frame.positionMode = 'absolute';
+      frame.posX = 'left';
+      frame.posY = 'bottom';
       frame.marginTop = 0;
       frame.marginRight = 0;
-      frame.marginBottom = slot.bottom ?? 72;
-      frame.marginLeft = slot.left ?? 32;
+      frame.marginBottom = slot.bottom ?? 84;
+      frame.marginLeft = slot.left ?? 72;
       frame.width = slot.width;
-      frame.height = 28;
-      frame.padding = 4;
+      frame.height = slot.height;
+      frame.padding = 2;
       frame.bgColor = '#0f172a';
       frame.bgOpacity = 80;
       frame.borderColor = '#38bdf8';
       frame.borderWidth = 1;
       frame.borderRadius = 4;
+      frame.alignItems = 'FlexStart';
+      frame.justifyContent = 'Center';
       const txt = createDisplayKitElement('[targetPlayer] · [targetRole]', frame.id);
       txt.name = 'Role Line';
       txt.font = 'RobotoRegular';
-      txt.fontSize = 14;
+      txt.fontSize = 13;
       txt.color = '#e0f2fe';
       txt.align = 'MiddleLeft';
       txt.marginLeft = 6;
@@ -291,6 +394,8 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
       frame.borderWidth = 2;
       frame.borderRadius = 6;
       frame.positionMode = 'absolute';
+      frame.posX = 'left';
+      frame.posY = 'top';
       frame.marginTop = 24;
       frame.marginLeft = 24;
       const title = createDisplayKitElement('ACTIVE STATUS', frame.id);
@@ -317,6 +422,8 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
     updateEl(elId, {
       positionMode: 'absolute',
       parentId: '',
+      posX: anchor.right !== undefined ? 'right' : 'left',
+      posY: anchor.bottom !== undefined ? 'bottom' : 'top',
       marginTop: anchor.top ?? 0,
       marginRight: anchor.right ?? 0,
       marginBottom: anchor.bottom ?? 0,
@@ -415,11 +522,11 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
       const ml = Number(el.marginLeft ?? 0);
       if (posMode === 'absolute') {
         lines.push(`${varName}.Position.Position = Position.Absolute;`);
-        const allZero = mt === 0 && mr === 0 && mb === 0 && ml === 0;
-        if (mt !== 0 || allZero) lines.push(`${varName}.Position.Top = ${mt}f;`);
-        if (mr !== 0) lines.push(`${varName}.Position.Right = ${mr}f;`);
-        if (mb !== 0) lines.push(`${varName}.Position.Bottom = ${mb}f;`);
-        if (ml !== 0 || allZero) lines.push(`${varName}.Position.Left = ${ml}f;`);
+        const edges = resolveDisplayKitAbsEdges(el);
+        if (edges.top !== undefined) lines.push(`${varName}.Position.Top = ${edges.top}f;`);
+        if (edges.right !== undefined) lines.push(`${varName}.Position.Right = ${edges.right}f;`);
+        if (edges.bottom !== undefined) lines.push(`${varName}.Position.Bottom = ${edges.bottom}f;`);
+        if (edges.left !== undefined) lines.push(`${varName}.Position.Left = ${edges.left}f;`);
       } else {
         if (mt !== 0) lines.push(`${varName}.Spacing.MarginTop = ${mt}f;`);
         if (mr !== 0) lines.push(`${varName}.Spacing.MarginRight = ${mr}f;`);
@@ -484,7 +591,7 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
     const brd = el.borderRadius ?? 0;
     const bgOp = el.bgOpacity ?? (isFrame ? 85 : 0);
     const isAbs = el.positionMode === 'absolute';
-    const allZeroAbs = isAbs && el.marginTop === 0 && el.marginRight === 0 && el.marginBottom === 0 && el.marginLeft === 0;
+    const absEdges = isAbs ? resolveDisplayKitAbsEdges(el) : null;
     const tow = el.textOutlineWidth ?? 0;
 
     // Rendered at native 1920×1080 virtual pixels inside a scaled stage so sizes match Unity UI Toolkit 1:1.
@@ -500,12 +607,12 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
       height: el.height && el.height > 0 ? `${el.height}px` : undefined,
       padding: el.padding ? `${el.padding}px` : undefined,
       overflow: el.kind === 'text' ? 'hidden' : undefined,
-      ...(isAbs
+      ...(isAbs && absEdges
         ? {
-            top: el.marginTop !== 0 || allZeroAbs ? `${el.marginTop}px` : undefined,
-            right: el.marginRight !== 0 ? `${el.marginRight}px` : undefined,
-            bottom: el.marginBottom !== 0 ? `${el.marginBottom}px` : undefined,
-            left: el.marginLeft !== 0 || allZeroAbs ? `${el.marginLeft}px` : undefined,
+            top: absEdges.top !== undefined ? `${absEdges.top}px` : undefined,
+            right: absEdges.right !== undefined ? `${absEdges.right}px` : undefined,
+            bottom: absEdges.bottom !== undefined ? `${absEdges.bottom}px` : undefined,
+            left: absEdges.left !== undefined ? `${absEdges.left}px` : undefined,
           }
         : {
             marginTop: `${el.marginTop}px`,
@@ -525,11 +632,12 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
       return (
         <div
           key={el.id}
+          onPointerDown={(e) => startDragAbs(e, el)}
           onClick={(e) => {
             e.stopPropagation();
             setSelectedId(el.id);
           }}
-          className={`cursor-pointer flex ${isRow ? 'flex-row' : 'flex-col'} ${
+          className={`${isAbs ? 'cursor-move' : 'cursor-pointer'} flex ${isRow ? 'flex-row' : 'flex-col'} ${
             isSelected ? 'outline outline-2 outline-dashed outline-[#38bdf8]' : ''
           }`}
           style={{ ...sharedStyle, alignItems: frameAlignCss, justifyContent: frameJustifyCss }}
@@ -545,11 +653,12 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
     return (
       <div
         key={el.id}
+        onPointerDown={(e) => startDragAbs(e, el)}
         onClick={(e) => {
           e.stopPropagation();
           setSelectedId(el.id);
         }}
-        className={`cursor-pointer flex flex-col ${
+        className={`${isAbs ? 'cursor-move' : 'cursor-pointer'} flex flex-col ${
           isSelected ? 'outline outline-2 outline-dashed outline-[#38bdf8]' : ''
         }`}
         style={{
@@ -837,6 +946,27 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
                 >
                   {showHudGuide && (
                     <div className="pointer-events-none absolute inset-0">
+                      {/* Simulated subtle SCP:SL bottom-left HP heart icon silhouette */}
+                      <div
+                        style={{
+                          position: 'absolute',
+                          bottom: '50px',
+                          left: '34px',
+                          width: '28px',
+                          height: '28px',
+                          borderRadius: '4px',
+                          border: '2px solid rgba(239,68,68,0.55)',
+                          backgroundColor: 'rgba(239,68,68,0.16)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          color: 'rgba(255,255,255,0.75)',
+                          fontSize: '16px',
+                          fontWeight: 700,
+                        }}
+                      >
+                        +
+                      </div>
                       {SCP_SL_HUD_ANCHORS.filter((a) => a.showInGuide).map((a) => (
                         <div
                           key={a.id}
@@ -853,7 +983,7 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
                             display: 'flex',
                             alignItems: 'center',
                             paddingLeft: '8px',
-                            fontSize: '14px',
+                            fontSize: '13px',
                             fontWeight: 600,
                             color: a.color,
                             fontFamily: 'ui-monospace, SFMono-Regular, monospace',
@@ -882,7 +1012,7 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
               </div>
             )}
             <div className="text-[10.5px] font-mono" style={{ color: 'var(--text-muted)' }}>
-              Exact 1920×1080 stage ({Math.round(stageScale * 100)}%) · SortOrder {Math.round(Number(canvas.sortOrder ?? 0))} · Snapshot only (re-Show/Edit to refresh)
+              Exact 1920×1080 stage ({Math.round(stageScale * 100)}%) · Drag absolute elements to move · SortOrder {Math.round(Number(canvas.sortOrder ?? 0))}
             </div>
           </div>
 
@@ -1083,14 +1213,63 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
                         className="w-full px-1.5 py-1 text-[11px] bg-[var(--bg-input)] border border-[var(--border-main)] rounded-[2px] text-[var(--text-main)] focus:outline-none focus:border-[#38bdf8] resize-none"
                       />
                     </label>
-                    <div className="space-y-1">
-                      <span className="text-[9.5px] uppercase tracking-wide text-[var(--text-muted)]">Insert placeholder (also works with &#123;...&#125;)</span>
+                    <div className="space-y-1.5">
+                      {loopTokens.length > 0 && (
+                        <div className="space-y-1 p-1.5 rounded-[2px] border border-amber-500/35 bg-amber-500/10">
+                          <span className="text-[9.5px] uppercase tracking-wide font-semibold text-amber-400">
+                            Active Loop Tokens (click to insert)
+                          </span>
+                          <div className="flex flex-wrap gap-1">
+                            {loopTokens.map((lt) => (
+                              <button
+                                key={lt.token}
+                                type="button"
+                                onClick={() => insertTokenAtCursor(selected, lt.token)}
+                                className="h-5 px-1.5 text-[9.5px] font-mono rounded-[2px] border border-amber-500/40 bg-[var(--bg-card)] hover:bg-amber-500/20 text-amber-300"
+                                title={lt.meaning}
+                              >
+                                {lt.token}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {projectVars && (projectVars.numVars.length > 0 || projectVars.strVars.length > 0) && (
+                        <div className="space-y-1">
+                          <span className="text-[9.5px] uppercase tracking-wide text-[var(--text-muted)]">Project Variables</span>
+                          <div className="flex flex-wrap gap-1">
+                            {projectVars.numVars.map((vn) => (
+                              <button
+                                key={`num_${vn}`}
+                                type="button"
+                                onClick={() => insertTokenAtCursor(selected, `[var:${vn}]`)}
+                                className="h-5 px-1.5 text-[9.5px] font-mono rounded-[2px] border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400"
+                                title={`Insert number variable [var:${vn}]`}
+                              >
+                                [var:{vn}]
+                              </button>
+                            ))}
+                            {projectVars.strVars.map((vs) => (
+                              <button
+                                key={`str_${vs}`}
+                                type="button"
+                                onClick={() => insertTokenAtCursor(selected, `[str:${vs}]`)}
+                                className="h-5 px-1.5 text-[9.5px] font-mono rounded-[2px] border border-violet-500/40 bg-violet-500/10 hover:bg-violet-500/20 text-violet-300"
+                                title={`Insert text variable [str:${vs}]`}
+                              >
+                                [str:{vs}]
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      <span className="text-[9.5px] uppercase tracking-wide text-[var(--text-muted)] block">Insert placeholder (also works with &#123;...&#125;)</span>
                       <div className="flex flex-wrap gap-1">
                         {DYNAMIC_PLACEHOLDERS.map((tok) => (
                           <button
                             key={tok}
                             type="button"
-                            onClick={() => updateEl(selected.id, { text: `${selected.text || ''}${tok}` })}
+                            onClick={() => insertTokenAtCursor(selected, tok)}
                             className="h-5 px-1.5 text-[9.5px] font-mono rounded-[2px] border border-[var(--border-main)] bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] hover:border-[#38bdf8]/60 text-[#0284c7]"
                             title={`Insert ${tok}`}
                           >
@@ -1330,13 +1509,68 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
                     </span>
                     <select
                       value={selected.positionMode || 'flow'}
-                      onChange={(e) => updateEl(selected.id, { positionMode: e.target.value as 'flow' | 'absolute' })}
+                      onChange={(e) => {
+                        const mode = e.target.value as 'flow' | 'absolute';
+                        if (mode === 'absolute') {
+                          const edges = resolveDisplayKitAbsEdges(selected);
+                          updateEl(selected.id, {
+                            positionMode: mode,
+                            posX: edges.anchorX === 'auto' ? 'left' : edges.anchorX,
+                            posY: edges.anchorY === 'auto' ? 'top' : edges.anchorY,
+                          });
+                        } else {
+                          updateEl(selected.id, { positionMode: mode });
+                        }
+                      }}
                       className={`${inputCls} text-[10px]`}
                     >
                       <option value="flow">Flow (Margin)</option>
                       <option value="absolute">Absolute (Pos)</option>
                     </select>
                   </div>
+                  {selected.positionMode === 'absolute' && (() => {
+                    const edges = resolveDisplayKitAbsEdges(selected);
+                    const btnCls = (active: boolean) =>
+                      `h-5 px-1.5 text-[9.5px] rounded-[2px] border transition-colors ${
+                        active
+                          ? 'bg-[#0284c7]/20 border-[#38bdf8] text-[#7dd3fc] font-semibold'
+                          : 'bg-[var(--bg-card)] border-[var(--border-main)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]'
+                      }`;
+                    return (
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <div className="space-y-0.5">
+                          <span className="text-[9.5px] text-[var(--text-muted)] uppercase">X Anchor</span>
+                          <div className="grid grid-cols-3 gap-0.5">
+                            {(['left', 'auto', 'right'] as const).map((ax) => (
+                              <button
+                                key={ax}
+                                type="button"
+                                onClick={() => updateEl(selected.id, { posX: ax })}
+                                className={btnCls(edges.anchorX === ax)}
+                              >
+                                {ax === 'auto' ? 'Auto' : ax === 'left' ? 'Left' : 'Right'}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="space-y-0.5">
+                          <span className="text-[9.5px] text-[var(--text-muted)] uppercase">Y Anchor</span>
+                          <div className="grid grid-cols-3 gap-0.5">
+                            {(['top', 'auto', 'bottom'] as const).map((ay) => (
+                              <button
+                                key={ay}
+                                type="button"
+                                onClick={() => updateEl(selected.id, { posY: ay })}
+                                className={btnCls(edges.anchorY === ay)}
+                              >
+                                {ay === 'auto' ? 'Auto' : ay === 'top' ? 'Top' : 'Btm'}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
                   <select
                     value=""
                     onChange={(e) => {
@@ -1359,17 +1593,36 @@ export const DisplayKitStudio: React.FC<DisplayKitStudioProps> = ({
                     ))}
                   </select>
                   <div className="grid grid-cols-4 gap-1.5">
-                    {(['marginTop', 'marginRight', 'marginBottom', 'marginLeft'] as const).map((k) => (
-                      <label key={k} className="block space-y-0.5">
-                        <span className="text-[9.5px] text-[var(--text-muted)] uppercase">{k.replace('margin', '')}</span>
-                        <input
-                          type="number"
-                          value={selected[k]}
-                          onChange={(e) => updateEl(selected.id, { [k]: Number(e.target.value) || 0 })}
-                          className={`${inputCls} w-full`}
-                        />
-                      </label>
-                    ))}
+                    {(['marginTop', 'marginRight', 'marginBottom', 'marginLeft'] as const).map((k) => {
+                      const isAbs = selected.positionMode === 'absolute';
+                      const edges = isAbs ? resolveDisplayKitAbsEdges(selected) : null;
+                      const isPinned =
+                        !isAbs ||
+                        (k === 'marginTop' && edges?.anchorY === 'top') ||
+                        (k === 'marginBottom' && edges?.anchorY === 'bottom') ||
+                        (k === 'marginLeft' && edges?.anchorX === 'left') ||
+                        (k === 'marginRight' && edges?.anchorX === 'right');
+                      const autoPinPatch = (val: number): Partial<DisplayKitElement> => {
+                        if (!isAbs) return { [k]: val };
+                        if (k === 'marginTop') return { marginTop: val, posY: 'top' };
+                        if (k === 'marginBottom') return { marginBottom: val, posY: 'bottom' };
+                        if (k === 'marginLeft') return { marginLeft: val, posX: 'left' };
+                        return { marginRight: val, posX: 'right' };
+                      };
+                      return (
+                        <label key={k} className={`block space-y-0.5 ${isPinned ? '' : 'opacity-45'}`}>
+                          <span className={`text-[9.5px] uppercase ${isAbs && isPinned ? 'text-[#38bdf8] font-semibold' : 'text-[var(--text-muted)]'}`}>
+                            {k.replace('margin', '')}
+                          </span>
+                          <input
+                            type="number"
+                            value={selected[k]}
+                            onChange={(e) => updateEl(selected.id, autoPinPatch(Number(e.target.value) || 0))}
+                            className={`${inputCls} w-full ${isAbs && isPinned ? 'border-[#38bdf8]/60' : ''}`}
+                          />
+                        </label>
+                      );
+                    })}
                   </div>
                 </div>
               </section>
